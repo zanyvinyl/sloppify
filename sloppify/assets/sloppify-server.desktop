@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=sloppify server
+Comment=share your music with your other devices
+Exec=sloppify --serve
+Icon=sloppify
+Categories=AudioVideo;Audio;Network;
+Terminal=true

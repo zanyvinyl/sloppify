@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=sloppify
+Comment=music player with lots of features
+Exec=sloppify %f
+Icon=sloppify
+Categories=AudioVideo;Audio;Player;Music;
+MimeType=application/x-sloppify-profile;
+StartupWMClass=sloppify
+Terminal=false

@@ -1,0 +1,85 @@
+name: release builds
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux-x86_64
+          - os: ubuntu-22.04-arm
+            name: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools and libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config autoconf automake libtool \
+            libasound2-dev libxkbcommon-dev libwayland-dev libssl-dev libdbus-1-dev libgl1-mesa-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+      - run: rustup update stable
+      - run: cargo build --release --locked
+      - name: Package (binary + desktop files for the installer)
+        run: |
+          mkdir stage
+          cp target/release/sloppify stage/
+          mkdir stage/assets
+          cp assets/sloppify.png assets/sloppify-zcfg.xml assets/sloppify.desktop assets/sloppify-server.desktop stage/assets/
+          tar -C stage -czf sloppify-${{ matrix.name }}.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sloppify-${{ matrix.name }}
+          path: sloppify-${{ matrix.name }}.tar.gz
+
+  windows:
+    # cross-compiled from Linux with mingw, like the exe that is in the repository
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: mingw and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 autoconf automake libtool pkg-config build-essential
+      - run: rustup update stable && rustup target add x86_64-pc-windows-gnu
+      - run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sloppify-windows
+          path: target/x86_64-pc-windows-gnu/release/sloppify.exe
+
+  windows-setup:
+    # the setup wizard (sloppify-setup.exe), compiled with Inno Setup
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sloppify-windows
+          path: windows
+      - run: choco install innosetup -y --no-progress
+      - run: iscc windows\sloppify.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sloppify-setup
+          path: windows/Output/sloppify-setup.exe
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, windows-setup]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

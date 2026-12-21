@@ -1,0 +1,1149 @@
+use crate::app::{App, Region};
+use crate::config::Sticker;
+use crate::gfx::Fx;
+use crate::dialog::Kind;
+use crate::theme::c;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, LayerId, Order, Pos2, Rect, RichText, Sense};
+
+const PANELS: [&str; 8] = ["top_bar", "sidebar", "right_panel", "queue_panel", "lyrics_panel", "info_panel", "player_bar", "main"];
+
+fn label_of(r: &Region) -> String {
+    match r {
+        Region::Global => "global style".into(),
+        Region::Background => "background".into(),
+        Region::Stickers => "elements".into(),
+        Region::TopBar => "top bar".into(),
+        Region::Sidebar => "sidebar".into(),
+        Region::PlayerBar => "player bar".into(),
+        Region::SeekBar => "seek bar".into(),
+        Region::RightPanel => "queue / lyrics panel".into(),
+        Region::QueuePanel => "queue panel".into(),
+        Region::LyricsPanel => "lyrics panel".into(),
+        Region::InfoPanel => "info panel".into(),
+        Region::Main => "main area".into(),
+        Region::Icon(n) => format!("icon: {n}"),
+        Region::FsGlobal => "fullscreen layout".into(),
+        Region::FsBackground => "fullscreen background".into(),
+        Region::FsCover => "fullscreen cover".into(),
+        Region::FsText => "fullscreen song name".into(),
+        Region::FsLyrics => "fullscreen lyrics".into(),
+        Region::FsBar => "fullscreen player bar".into(),
+    }
+}
+
+/// Lets a colour take its value from the album cover instead.
+pub(super) enum Follow<'a> {
+    None,
+    Flag(&'a mut bool),
+    Key(&'a mut std::collections::BTreeSet<String>, &'a str),
+}
+
+/// Switch, size, strength and colour of a glow.
+fn glow_editor(ui: &mut egui::Ui, id: &str, label: &str, g: &mut crate::config::Glow, open: &mut Option<String>) {
+    ui.checkbox(&mut g.on, label);
+    if g.on {
+        ui.add(egui::Slider::new(&mut g.radius, 2.0..=60.0).text("glow size"));
+        ui.add(egui::Slider::new(&mut g.strength, 0.1..=1.0).text("glow strength"));
+        color_row(ui, &format!("{id}_glow"), "glow color", &mut g.color, open, Follow::Flag(&mut g.from_cover));
+    }
+}
+
+pub(super) fn color_row(ui: &mut egui::Ui, id: &str, label: &str, col: &mut [u8; 3], open: &mut Option<String>, follow: Follow) {
+    let mut on = match &follow {
+        Follow::Key(set, k) => set.contains(*k),
+        Follow::Flag(b) => **b,
+        Follow::None => false,
+    };
+    ui.horizontal(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::click());
+        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(col[0], col[1], col[2]));
+        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, Color32::from_gray(140)));
+        if resp.clicked() {
+            *open = if open.as_deref() == Some(id) { None } else { Some(id.to_string()) };
+        }
+        ui.label(label);
+        match follow {
+            Follow::Key(set, k) => {
+                if ui.checkbox(&mut on, "from cover").on_hover_text("use the colour of the current album cover").changed() {
+                    if on {
+                        set.insert(k.to_string());
+                    } else {
+                        set.remove(k);
+                    }
+                }
+            }
+            Follow::Flag(flag) => {
+                if ui.checkbox(&mut on, "from cover").on_hover_text("use the colour of the current album cover").changed() {
+                    *flag = on;
+                }
+            }
+            Follow::None => {}
+        }
+    });
+    if on {
+        return; // the cover decides, nothing to pick
+    }
+    if open.as_deref() == Some(id) {
+        let mut c32 = Color32::from_rgb(col[0], col[1], col[2]);
+        if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
+            *col = [c32.r(), c32.g(), c32.b()];
+        }
+    }
+}
+
+impl App {
+    /// The album cover as a full-window background (with the same blur / pixel art / darken as an image).
+    fn draw_cover_background(&mut self, ctx: &egui::Context) {
+        let (blur, pix, pal) = (self.ui.bg_blur, self.ui.bg_pixel as u32, self.ui.bg_pixel_colors);
+        let key = format!("{}|{blur:.1}|{pix}|{pal}", self.cover_gen);
+        if self.cover_bg.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+            let Some(ci) = self.cover_image.as_ref() else { return };
+            let bytes: Vec<u8> = ci.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let Some(mut img) = image::RgbaImage::from_raw(ci.size[0] as u32, ci.size[1] as u32, bytes) else { return };
+            if blur > 0.5 {
+                img = image::imageops::blur(&img, blur);
+            }
+            if pix > 1 {
+                img = crate::gfx::pixel_art(&img, pix, pal);
+            }
+            let out = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let opts = if pix > 1 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            self.cover_bg = Some((key, ctx.load_texture("cover_bg", out, opts)));
+        }
+        let Some((_, tex)) = &self.cover_bg else { return };
+        let screen = ctx.screen_rect();
+        // the cover is square: crop the middle to the window's shape
+        let sa = screen.width() / screen.height().max(1.0);
+        let uv = if sa > 1.0 {
+            let f = 1.0 / sa;
+            Rect::from_min_max(pos2(0.0, (1.0 - f) / 2.0), pos2(1.0, (1.0 + f) / 2.0))
+        } else {
+            let f = sa;
+            Rect::from_min_max(pos2((1.0 - f) / 2.0, 0.0), pos2((1.0 + f) / 2.0, 1.0))
+        };
+        let painter = ctx.layer_painter(LayerId::background());
+        painter.image(tex.id(), screen, uv, Color32::WHITE);
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha((self.ui.bg_dim.clamp(0.0, 1.0) * 255.0) as u8));
+    }
+
+    pub fn draw_background(&mut self, ctx: &egui::Context) {
+        if self.ui.bg_cover && self.cover_image.is_some() {
+            self.draw_cover_background(ctx);
+            return;
+        }
+        let path = self.ui.bg_path.clone();
+        if path.is_empty() {
+            self.bg_key.clear();
+            return;
+        }
+        let blur = self.ui.bg_blur;
+        let max = 1280;
+        let (pix, pal) = (self.ui.bg_pixel as u32, self.ui.bg_pixel_colors);
+        let key = crate::gfx::Fx { max, blur, pix, pal, gray: false }.key(&path);
+        if self.bg_key != key {
+            let old = std::mem::replace(&mut self.bg_key, key);
+            self.anims.remove(&old);
+            self.anim_pending.remove(&old);
+        }
+        let t = ctx.input(|i| i.time);
+        let dim = self.ui.bg_dim;
+        if let Some(a) = self.anim_fx(&path, crate::gfx::Fx { max, blur, pix, pal, gray: false }) {
+            let tex = a.at(t);
+            let [w, h] = a.size;
+            let animated = a.animated();
+            let screen = ctx.screen_rect();
+            let sa = screen.width() / screen.height().max(1.0);
+            let ia = w as f32 / h.max(1) as f32;
+            let uv = if ia > sa {
+                let f = sa / ia;
+                Rect::from_min_max(pos2((1.0 - f) / 2.0, 0.0), pos2((1.0 + f) / 2.0, 1.0))
+            } else {
+                let f = ia / sa;
+                Rect::from_min_max(pos2(0.0, (1.0 - f) / 2.0), pos2(1.0, (1.0 + f) / 2.0))
+            };
+            let painter = ctx.layer_painter(LayerId::background());
+            painter.image(tex.id(), screen, uv, Color32::WHITE);
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha((dim.clamp(0.0, 1.0) * 255.0) as u8));
+            if animated {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
+        }
+    }
+
+    fn anchor_rect(&self, name: &str, screen: Rect) -> Rect {
+        if name == "window" {
+            screen
+        } else {
+            self.anchor_rects.get(name).copied().unwrap_or(screen)
+        }
+    }
+
+    /// Where the sticker sits before its pixel offset is added (what snapping works on).
+    fn sticker_base(&self, s: &Sticker, screen: Rect) -> Pos2 {
+        let r = self.anchor_rect(&s.anchor, screen);
+        pos2(r.left() + s.x * r.width(), r.top() + s.y * r.height())
+    }
+    fn sticker_pivot(&self, s: &Sticker, screen: Rect) -> Pos2 {
+        self.sticker_base(s, screen) + vec2(s.off_x, s.off_y)
+    }
+
+    pub fn draw_stickers(&mut self, ctx: &egui::Context, front: bool) {
+        let screen = ctx.screen_rect();
+        if front {
+            egui::Area::new(Id::new("stickers_front_area"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(0.0, 0.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let painter = ui.painter().with_clip_rect(screen);
+                    self.draw_elements(ctx, &painter, true);
+                });
+        } else {
+            let painter = ctx.layer_painter(LayerId::background());
+            self.draw_elements(ctx, &painter, false);
+        }
+    }
+
+    fn draw_elements(&mut self, ctx: &egui::Context, painter: &egui::Painter, front: bool) {
+        let screen = ctx.screen_rect();
+        let t = ctx.input(|i| i.time);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let fscale = (screen.width() / 1280.0).clamp(0.5, 2.0);
+        let stickers: Vec<Sticker> = self.ui.stickers.iter().filter(|s| s.front == front).cloned().collect();
+        let playing = !self.paused && self.queue.current.is_some();
+        let mut dancing = false;
+        let stickers: Vec<Sticker> = stickers.into_iter().map(|s| self.eff_sticker(s)).collect();
+        for s in stickers {
+            let is_img = s.kind == "image";
+            let (base, tid) = if is_img {
+                let fx = Fx { max: 512, blur: s.blur, pix: s.pixelate as u32, pal: s.pixel_colors, gray: s.grayscale };
+                let (tid, [w, h], animated) = {
+                    let Some(a) = self.anim_fx(&s.path, fx) else { continue };
+                    (a.at(t).id(), a.size, a.animated())
+                };
+                if animated {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                }
+                (vec2(w as f32, h as f32) * s.scale.max(0.05) * fscale, Some(tid))
+            } else {
+                if playing {
+                    dancing = true;
+                }
+                (vec2(s.w, s.h) * s.scale.max(0.05) * fscale, None)
+            };
+            self.sticker_sizes.insert(s.id, base);
+            let pivot = if self.drag_sticker == Some(s.id) {
+                self.drag_pivot + vec2(s.off_x, s.off_y)
+            } else {
+                self.sticker_pivot(&s, screen)
+            };
+            let target = if playing {
+                match s.dance {
+                    1 => self.dance_pulse,
+                    2 => self.dance_level,
+                    3 => self.dance_bands[0],
+                    4 => self.dance_bands[1],
+                    5 => self.dance_bands[2],
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let st = self.springs.entry(s.id).or_insert((0.0, 0.0));
+            if s.dance != 0 {
+                dancing = true;
+                let k = 240.0_f32;
+                let zeta = (1.0 - 0.9 * s.dance_bounce.clamp(0.0, 1.0)).max(0.08);
+                let damp = 2.0 * zeta * k.sqrt();
+                let steps = ((dt / 0.004).ceil() as i32).max(1);
+                let step = dt / steps as f32;
+                for _ in 0..steps {
+                    let acc = k * (target - st.0) - damp * st.1;
+                    st.1 += acc * step;
+                    st.0 += st.1 * step;
+                }
+            } else {
+                *st = (0.0, 0.0);
+            }
+            let stretch = st.0 * s.dance_amount;
+            let sx = (1.0 - stretch * s.dance_squash).max(0.2);
+            let sy = (1.0 + stretch).max(0.2);
+            if let Some(tid) = tid {
+                let pv = match s.origin {
+                    0 => vec2(0.5, 1.0),
+                    1 => vec2(0.5, 0.5),
+                    _ => vec2(0.5, 0.0),
+                };
+                let (sin, cos) = s.rotation.to_radians().sin_cos();
+                let corners = [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0)];
+                let a = s.opacity.clamp(0.0, 1.0);
+                let col = match s.tint {
+                    Some(tn) => Color32::from_rgb(tn[0], tn[1], tn[2]).linear_multiply(a),
+                    None => Color32::from_white_alpha((a * 255.0) as u8),
+                };
+                if s.glow.on {
+                    if let Some((gtex, ratio)) = self.glow_texture(ctx, &s.path, s.glow.radius) {
+                        let padx = ratio.x * base.x * sx;
+                        let pady = ratio.y * base.y * sy;
+                        let gcol = self.glow_color(&s.glow).linear_multiply(s.glow.strength.clamp(0.0, 1.0) * a);
+                        let mut gm = egui::Mesh::with_texture(gtex.id());
+                        for cn in corners {
+                            let lx = (cn.x - pv.x) * base.x * sx + (cn.x * 2.0 - 1.0) * padx;
+                            let ly = (cn.y - pv.y) * base.y * sy + (cn.y * 2.0 - 1.0) * pady;
+                            let pos = pivot + vec2(lx * cos - ly * sin, lx * sin + ly * cos);
+                            gm.vertices.push(egui::epaint::Vertex { pos, uv: pos2(cn.x, cn.y), color: gcol });
+                        }
+                        gm.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                        painter.add(egui::Shape::mesh(gm));
+                    }
+                }
+                let mut mesh = egui::Mesh::with_texture(tid);
+                let mut min = pos2(f32::MAX, f32::MAX);
+                let mut max = pos2(f32::MIN, f32::MIN);
+                for cn in corners {
+                    let lx = (cn.x - pv.x) * base.x * sx;
+                    let ly = (cn.y - pv.y) * base.y * sy;
+                    let pos = pivot + vec2(lx * cos - ly * sin, lx * sin + ly * cos);
+                    min = min.min(pos);
+                    max = max.max(pos);
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(cn.x, cn.y), color: col });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+                self.sticker_rects.push((s.id, Rect::from_min_max(min, max)));
+            } else {
+                if s.glow.on {
+                    // approximate outline of the element (rotation is ignored for the glow)
+                    let pvv = match s.origin {
+                        0 => vec2(0.5, 1.0),
+                        1 => vec2(0.5, 0.5),
+                        _ => vec2(0.5, 0.0),
+                    };
+                    let (wr, hr) = (base.x * sx, base.y * sy);
+                    let rect = Rect::from_min_size(pivot - vec2(pvv.x * wr, pvv.y * hr), vec2(wr, hr));
+                    let rounding = if s.kind == "cover" && s.rounded { wr.min(hr) / 2.0 } else { 6.0 };
+                    let g = s.glow.clone();
+                    self.glow_rect(painter, rect, rounding, &g);
+                }
+                let r = self.draw_widget(painter, &s, base, pivot, sx, sy, t);
+                self.sticker_rects.push((s.id, r));
+            }
+        }
+        if dancing && playing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn selected_rect(&self) -> Option<Rect> {
+        match &self.edit_target {
+            Region::Global | Region::Background => None,
+            Region::Stickers => self
+                .sel_sticker
+                .and_then(|id| self.sticker_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| r.expand(6.0))),
+            r => self.regions.iter().find(|(rr, _)| rr == r).map(|(_, rc)| *rc),
+        }
+    }
+
+    pub fn add_widget(&mut self, kind: &str) {
+        let mut s = super::widgets::widget_defaults(kind);
+        s.id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let id = s.id;
+        self.ui.stickers.push(s);
+        self.sel_sticker = Some(id);
+        self.edit_target = Region::Stickers;
+    }
+
+    fn dividers(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut ys = Vec::new();
+        let mut xs = Vec::new();
+        if let Some(r) = self.anchor_rects.get("top_bar") {
+            ys.push(r.bottom());
+        }
+        if let Some(r) = self.anchor_rects.get("player_bar") {
+            ys.push(r.top());
+        }
+        if let Some(r) = self.anchor_rects.get("sidebar") {
+            xs.push(if self.ui.sidebar_right { r.left() } else { r.right() });
+        }
+        if let Some(r) = self.anchor_rects.get("right_panel") {
+            xs.push(if self.ui.sidebar_right { r.right() } else { r.left() });
+        }
+        for (i, n) in ["queue_panel", "lyrics_panel", "info_panel"].iter().enumerate() {
+            if let Some(r) = self.anchor_rects.get(*n) {
+                xs.push(if self.ui.panel_sides[i] { r.right() } else { r.left() });
+            }
+        }
+        for (vertical, v) in &self.extra_dividers {
+            if *vertical {
+                xs.push(*v);
+            } else {
+                ys.push(*v);
+            }
+        }
+        (ys, xs)
+    }
+
+    fn snap_pivot(&mut self, id: u64, mut pv: Pos2) -> Pos2 {
+        let Some(size) = self.sticker_sizes.get(&id).copied() else { return pv };
+        let origin = self.ui.stickers.iter().find(|s| s.id == id).map(|s| s.origin).unwrap_or(0);
+        let pvy = match origin {
+            0 => 1.0,
+            1 => 0.5,
+            _ => 0.0,
+        };
+        let (ys, xs) = self.dividers();
+        let tol = 14.0;
+        let top = pv.y - pvy * size.y;
+        let bottom = top + size.y;
+        for y in ys {
+            if (bottom - y).abs() < tol {
+                pv.y += y - bottom;
+                self.snap_guides.push((false, y));
+                break;
+            } else if (top - y).abs() < tol {
+                pv.y += y - top;
+                self.snap_guides.push((false, y));
+                break;
+            }
+        }
+        let (l, r) = (pv.x - size.x / 2.0, pv.x + size.x / 2.0);
+        for x in xs {
+            if (pv.x - x).abs() < tol {
+                pv.x = x;
+                self.snap_guides.push((true, x));
+                break;
+            } else if (r - x).abs() < tol {
+                pv.x += x - r;
+                self.snap_guides.push((true, x));
+                break;
+            } else if (l - x).abs() < tol {
+                pv.x += x - l;
+                self.snap_guides.push((true, x));
+                break;
+            }
+        }
+        pv
+    }
+
+    fn set_anchor(&mut self, id: u64, pivot: Pos2, anchor: &str, screen: Rect) {
+        let r = self.anchor_rect(anchor, screen);
+        if let Some(s) = self.ui.stickers.iter_mut().find(|s| s.id == id) {
+            s.anchor = anchor.to_string();
+            s.x = (pivot.x - r.left()) / r.width().max(1.0);
+            s.y = (pivot.y - r.top()) / r.height().max(1.0);
+        }
+    }
+
+    fn commit_sticker(&mut self, id: u64, pivot: Pos2, screen: Rect) {
+        let mut best: Option<(&str, f32)> = None;
+        for name in PANELS {
+            if let Some(r) = self.anchor_rects.get(name) {
+                if r.expand(1.5).contains(pivot) {
+                    let area = r.width() * r.height();
+                    if best.map(|(_, a)| area < a).unwrap_or(true) {
+                        best = Some((name, area));
+                    }
+                }
+            }
+        }
+        let anchor = best.map(|(n, _)| n).unwrap_or("window");
+        self.set_anchor(id, pivot, anchor, screen);
+    }
+
+    pub fn draw_edit(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let accent = c(self.ui.accent);
+
+        let sel_rect = self.selected_rect();
+        let overlay = egui::Area::new(Id::new("edit_overlay"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                if let Some(hole) = sel_rect {
+                    let p = ui.painter().with_clip_rect(screen);
+                    let dim = Color32::from_black_alpha(150);
+                    let hole = hole.intersect(screen);
+                    p.rect_filled(Rect::from_min_max(screen.min, pos2(screen.right(), hole.top())), 0.0, dim);
+                    p.rect_filled(Rect::from_min_max(pos2(screen.left(), hole.bottom()), screen.max), 0.0, dim);
+                    p.rect_filled(Rect::from_min_max(pos2(screen.left(), hole.top()), pos2(hole.left(), hole.bottom())), 0.0, dim);
+                    p.rect_filled(Rect::from_min_max(pos2(hole.right(), hole.top()), pos2(screen.right(), hole.bottom())), 0.0, dim);
+                }
+                ui.allocate_rect(screen, Sense::click_and_drag())
+            });
+        let resp = overlay.inner;
+        let pointer = ctx.pointer_latest_pos();
+        let over_overlay = pointer
+            .and_then(|p| ctx.layer_id_at(p))
+            .map(|l| l == overlay.response.layer_id)
+            .unwrap_or(false);
+
+        let mut hit_sticker: Option<u64> = None;
+        let mut hit_region: Option<(Region, Rect)> = None;
+        if let (Some(p), true) = (pointer, over_overlay) {
+            hit_sticker = self.sticker_rects.iter().rev().find(|(_, r)| r.contains(p)).map(|(i, _)| *i);
+            if hit_sticker.is_none() {
+                hit_region = self
+                    .regions
+                    .iter()
+                    .filter(|(_, r)| r.contains(p))
+                    .min_by(|a, b| (a.1.width() * a.1.height()).partial_cmp(&(b.1.width() * b.1.height())).unwrap_or(std::cmp::Ordering::Equal))
+                    .cloned();
+            }
+        }
+
+        let hl = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("edit_hl")));
+        if let Some(id) = hit_sticker {
+            if let Some((_, r)) = self.sticker_rects.iter().find(|(i, _)| *i == id) {
+                hl.rect_stroke(*r, 2.0, egui::Stroke::new(2.0_f32, accent));
+            }
+        } else if let Some((reg, r)) = &hit_region {
+            hl.rect_filled(*r, 0.0, accent.linear_multiply(0.12));
+            hl.rect_stroke(*r, 0.0, egui::Stroke::new(2.0_f32, accent));
+            hl.text(r.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, label_of(reg), egui::FontId::proportional(13.0), Color32::WHITE);
+        }
+        if let Some(id) = self.sel_sticker {
+            if let Some((_, r)) = self.sticker_rects.iter().find(|(i, _)| *i == id) {
+                hl.rect_stroke(r.expand(3.0), 2.0, egui::Stroke::new(2.0_f32, Color32::WHITE));
+            }
+        }
+        for (vertical, v) in &self.snap_guides {
+            let (a, b) = if *vertical { (pos2(*v, screen.top()), pos2(*v, screen.bottom())) } else { (pos2(screen.left(), *v), pos2(screen.right(), *v)) };
+            hl.line_segment([a, b], egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 80, 200)));
+        }
+
+        if resp.drag_started() {
+            if let Some(id) = hit_sticker {
+                self.drag_sticker = Some(id);
+                self.sel_sticker = Some(id);
+                self.edit_target = Region::Stickers;
+                if let (Some(p), Some(s)) = (pointer, self.ui.stickers.iter().find(|s| s.id == id).cloned()) {
+                    let pv = self.sticker_base(&s, screen);
+                    self.drag_off = pv - p;
+                    self.drag_pivot = pv;
+                }
+            }
+        }
+        if let Some(id) = self.drag_sticker {
+            if resp.dragged() {
+                if let Some(p) = pointer {
+                    let mut pv = p + self.drag_off;
+                    self.snap_guides.clear();
+                    let snap = self.ui.stickers.iter().find(|s| s.id == id).map(|s| s.snap).unwrap_or(false);
+                    if snap {
+                        pv = self.snap_pivot(id, pv);
+                    }
+                    self.drag_pivot = pv;
+                }
+            }
+            if resp.drag_stopped() {
+                let pv = self.drag_pivot;
+                self.commit_sticker(id, pv, screen);
+                self.drag_sticker = None;
+                self.snap_guides.clear();
+            }
+        }
+        if resp.clicked() {
+            if let Some(id) = hit_sticker {
+                self.sel_sticker = Some(id);
+                self.edit_target = Region::Stickers;
+            } else if let Some((reg, _)) = hit_region {
+                self.edit_target = reg;
+            }
+        }
+
+        let fs_mode = self.fs_open;
+        egui::Window::new("customize")
+            .title_bar(false)
+            .resizable(false)
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_TOP, [0.0, 54.0])
+            .show(ctx, |ui| {
+                if fs_mode {
+                    // the fullscreen player has its own layout: only its parts are offered
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("edit mode").strong().color(accent));
+                        ui.label("fullscreen layout");
+                        ui.separator();
+                        for (target, label) in [
+                            (Region::FsGlobal, "layout"),
+                            (Region::FsBackground, "background"),
+                            (Region::FsCover, "cover"),
+                            (Region::FsText, "song name"),
+                            (Region::FsLyrics, "lyrics"),
+                            (Region::FsBar, "player bar"),
+                        ] {
+                            if ui.selectable_label(self.edit_target == target, label).clicked() {
+                                self.edit_target = target;
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("save profile").clicked() {
+                            self.save_profile();
+                        }
+                        if ui.button("leave fullscreen").clicked() {
+                            self.set_fs(false);
+                        }
+                        if ui.button(RichText::new("done").strong()).clicked() {
+                            self.edit_mode = false;
+                            self.open_picker = None;
+                        }
+                    });
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("edit mode").strong().color(accent));
+                    ui.label("click anything to change it");
+                    ui.separator();
+                    ui.menu_button("add +", |ui| {
+                        if ui.button("image or gif...").clicked() {
+                            self.pick_then(Kind::Image, |a, p| {
+                                let id = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos() as u64)
+                                    .unwrap_or(1);
+                                a.ui.stickers.push(Sticker { id, path: p, ..Default::default() });
+                                a.sel_sticker = Some(id);
+                                a.edit_target = Region::Stickers;
+                            });
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("audio reactive").small());
+                        for (kind, label) in super::widgets::WIDGET_KINDS {
+                            if ui.button(label).clicked() {
+                                self.add_widget(kind);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("global style").clicked() {
+                        self.edit_target = Region::Global;
+                    }
+                    if ui.button("background").clicked() {
+                        self.edit_target = Region::Background;
+                    }
+                    if ui.button("stickers").clicked() {
+                        self.edit_target = Region::Stickers;
+                    }
+                    ui.separator();
+                    if ui.button("save profile").clicked() {
+                        self.save_profile();
+                    }
+                    if ui.button(RichText::new("done").strong()).clicked() {
+                        self.edit_mode = false;
+                        self.open_picker = None;
+                    }
+                });
+            });
+
+        let before = self.ui.clone();
+        let mut open = true;
+        egui::Window::new(format!("edit: {}", label_of(&self.edit_target)))
+            .id(Id::new("inspector"))
+            .open(&mut open)
+            .order(Order::Tooltip)
+            .default_width(320.0)
+            .anchor(Align2::RIGHT_TOP, [-12.0, 110.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(screen.height() - 200.0).show(ui, |ui| self.inspector(ui));
+            });
+        if !open {
+            self.edit_target = Region::Global;
+            self.open_picker = None;
+        }
+        if self.ui != before {
+            self.theme_dirty = true;
+            if self.ui.show_right_panel != before.show_right_panel {
+                self.right_open = self.ui.show_right_panel;
+            }
+            if self.ui.sidebar_width != before.sidebar_width
+                || self.ui.right_panel_width != before.right_panel_width
+                || self.ui.queue_width != before.queue_width
+                || self.ui.lyrics_width != before.lyrics_width
+                || self.ui.info_width != before.info_width
+                || self.ui.topbar_height != before.topbar_height
+            {
+                self.force_panel_width = true;
+            }
+            if self.ui.split_panels != before.split_panels {
+                let on = self.ui.split_panels;
+                self.ui.split_panels = before.split_panels;
+                self.set_split(on);
+            }
+        }
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        let muted = c(self.ui.muted);
+        match self.edit_target.clone() {
+            Region::Global => {
+                {
+                    let open = &mut self.open_picker;
+                    let p = &mut self.ui;
+                    ui.label(RichText::new("colors").strong());
+                    color_row(ui, "accent", "accent", &mut p.accent, open, Follow::Key(&mut p.cover_colors, "accent"));
+                    color_row(ui, "background", "background", &mut p.background, open, Follow::Key(&mut p.cover_colors, "background"));
+                    color_row(ui, "panel", "panels and player bar", &mut p.panel, open, Follow::Key(&mut p.cover_colors, "panel"));
+                    color_row(ui, "surface", "surfaces and buttons", &mut p.surface, open, Follow::Key(&mut p.cover_colors, "surface"));
+                    color_row(ui, "text", "text", &mut p.text, open, Follow::Key(&mut p.cover_colors, "text"));
+                    color_row(ui, "muted", "muted text", &mut p.muted, open, Follow::Key(&mut p.cover_colors, "muted"));
+                    ui.checkbox(&mut p.dynamic_color, "highlights follow the cover");
+                    ui.checkbox(&mut p.dynamic_accent, "icons follow the cover");
+                    ui.add(egui::Slider::new(&mut p.panel_opacity, 0.0..=1.0).text("panel opacity"));
+                    ui.separator();
+                    ui.label(RichText::new("buttons").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("look of all buttons");
+                        let styles = [("default", "default"), ("flat", "flat"), ("outline", "outline"), ("soft", "soft tint"), ("pill", "pill")];
+                        let cur = styles.iter().find(|n| n.0 == p.button_style).map(|n| n.1).unwrap_or("default");
+                        egui::ComboBox::from_id_salt("button_style").selected_text(cur).show_ui(ui, |ui| {
+                            for (k, l) in styles {
+                                ui.selectable_value(&mut p.button_style, k.to_string(), l);
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(if p.button_image.is_empty() { "no button picture" } else { &p.button_image }).small().color(c(p.muted)));
+                    ui.label(RichText::new("shape").strong());
+                    ui.add(egui::Slider::new(&mut p.rounding, 0.0..=20.0).text("rounding"));
+                    ui.add(egui::Slider::new(&mut p.font_size, 10.0..=22.0).text("font size"));
+                    ui.add(egui::Slider::new(&mut p.spacing, 2.0..=14.0).text("spacing"));
+                    ui.add(egui::Slider::new(&mut p.icon_scale, 0.6..=1.6).text("icon size"));
+                    ui.add(egui::Slider::new(&mut p.icon_inactive_alpha, 0.0..=1.0).text("inactive icon opacity"));
+                    ui.separator();
+                    ui.label(RichText::new("text effects").strong());
+                    let fx = &mut p.text_fx;
+                    ui.checkbox(&mut fx.shadow, "shadow");
+                    if fx.shadow {
+                        color_row(ui, "shadow_color", "shadow color", &mut fx.shadow_color, open, Follow::Key(&mut p.cover_colors, "shadow_color"));
+                        ui.add(egui::Slider::new(&mut fx.shadow_alpha, 0.0..=1.0).text("shadow opacity"));
+                        ui.add(egui::Slider::new(&mut fx.shadow_dx, -6.0..=6.0).text("shadow x"));
+                        ui.add(egui::Slider::new(&mut fx.shadow_dy, -6.0..=6.0).text("shadow y"));
+                    }
+                    ui.checkbox(&mut fx.outline, "outline");
+                    if fx.outline {
+                        color_row(ui, "outline_color", "outline color", &mut fx.outline_color, open, Follow::Key(&mut p.cover_colors, "outline_color"));
+                        ui.add(egui::Slider::new(&mut fx.outline_width, 0.3..=3.0).text("outline width"));
+                        ui.add(egui::Slider::new(&mut fx.outline_alpha, 0.0..=1.0).text("outline opacity"));
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("font").strong());
+                }
+                self.font_picker(ui);
+                ui.separator();
+                ui.label(RichText::new("button pictures").strong());
+                super::centered_row(ui, |ui| {
+                    if ui.button("picture for all buttons...").clicked() {
+                        self.pick_then(Kind::Image, |a, p| {
+                            a.ui.button_image = p;
+                            a.theme_dirty = true;
+                        });
+                    }
+                    if !self.ui.button_image.is_empty() && ui.button("remove").clicked() {
+                        self.ui.button_image.clear();
+                        self.theme_dirty = true;
+                    }
+                });
+                ui.label(RichText::new("play / pause button").small());
+                ui.horizontal(|ui| {
+                    for (k, l) in [("circle", "circle"), ("rounded", "rounded square"), ("square", "square")] {
+                        ui.radio_value(&mut self.ui.play_shape, k.to_string(), l);
+                    }
+                });
+                ui.label(RichText::new(if self.ui.play_image.is_empty() { "no play button picture" } else { &self.ui.play_image }).small().color(muted));
+                super::centered_row(ui, |ui| {
+                    if ui.button("picture for the play button...").clicked() {
+                        self.pick_then(Kind::Image, |a, p| {
+                            a.ui.play_image = p;
+                        });
+                    }
+                    if !self.ui.play_image.is_empty() && ui.button("remove").clicked() {
+                        self.ui.play_image.clear();
+                    }
+                });
+                ui.separator();
+                let a = &mut self.ui.anim;
+                ui.label(RichText::new("animations").strong());
+                ui.checkbox(&mut a.enabled, "animate buttons");
+                ui.add(egui::Slider::new(&mut a.hover_scale, 0.8..=1.5).text("hover scale"));
+                ui.add(egui::Slider::new(&mut a.press_scale, 0.5..=1.2).text("press scale"));
+                ui.add(egui::Slider::new(&mut a.speed_ms, 10.0..=500.0).text("speed (ms)"));
+            }
+            Region::Background => {
+                ui.label(RichText::new(if self.ui.bg_path.is_empty() { "no background" } else { &self.ui.bg_path }).small().color(muted));
+                super::centered_row(ui, |ui| {
+                    if ui.button("choose image, gif or video...").clicked() {
+                        self.pick_then(Kind::Media, |a, p| {
+                            a.ui.bg_path = p;
+                            a.theme_dirty = true;
+                        });
+                    }
+                    if ui.button("remove").clicked() {
+                        self.ui.bg_path.clear();
+                    }
+                });
+                ui.checkbox(&mut self.ui.bg_cover, "cover as background");
+                ui.add(egui::Slider::new(&mut self.ui.bg_blur, 0.0..=40.0).text("blur"));
+                ui.add(egui::Slider::new(&mut self.ui.bg_pixel, 0.0..=40.0).text("pixel art (block size)"));
+                if self.ui.bg_pixel > 1.0 {
+                    ui.add(egui::Slider::new(&mut self.ui.bg_pixel_colors, 0..=64).text("pixel art colors (0 = all)"));
+                }
+                ui.add(egui::Slider::new(&mut self.ui.bg_dim, 0.0..=0.9).text("darken"));
+                ui.add(egui::Slider::new(&mut self.ui.panel_opacity, 0.0..=1.0).text("panel opacity"));
+                ui.label(
+                    RichText::new("lower the panel opacity so the background shows through. videos need ffmpeg installed and play as a low resolution loop of the first 15 seconds.")
+                        .small()
+                        .color(muted),
+                );
+            }
+            Region::Stickers => self.sticker_inspector(ui),
+            Region::SeekBar => {
+                let open = &mut self.open_picker;
+                let k = &mut self.ui.knob;
+                ui.label(RichText::new("the dot on the progress bar").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut k.show, 0, "on hover");
+                    ui.radio_value(&mut k.show, 1, "always");
+                    ui.radio_value(&mut k.show, 2, "never");
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut k.shape, 0, "circle");
+                    ui.radio_value(&mut k.shape, 1, "square");
+                    ui.radio_value(&mut k.shape, 2, "diamond");
+                    ui.radio_value(&mut k.shape, 3, "pill");
+                });
+                ui.add(egui::Slider::new(&mut k.size, 2.0..=16.0).text("size"));
+                let mut custom = k.color.is_some();
+                if ui.checkbox(&mut custom, "custom color").changed() {
+                    k.color = if custom { Some([255, 255, 255]) } else { None };
+                }
+                if let Some(col) = k.color.as_mut() {
+                    color_row(ui, "knob_color", "dot color", col, open, Follow::None);
+                }
+                ui.add(egui::Slider::new(&mut k.outline, 0.0..=4.0).text("outline"));
+                if k.outline > 0.0 {
+                    color_row(ui, "knob_outline", "outline color", &mut k.outline_color, open, Follow::None);
+                }
+                ui.separator();
+                ui.add(egui::Slider::new(&mut k.thickness, 2.0..=14.0).text("bar thickness"));
+            }
+            Region::TopBar => {
+                ui.add(egui::Slider::new(&mut self.ui.topbar_height, 34.0..=130.0).text("height"));
+                ui.add(egui::Slider::new(&mut self.ui.topbar_icon, 20.0..=90.0).text("icon size"));
+                if ui.button("open global style").clicked() {
+                    self.edit_target = Region::Global;
+                }
+            }
+            Region::Sidebar => {
+                let open = &mut self.open_picker;
+                let p = &mut self.ui;
+                color_row(ui, "sb_color", "color", &mut p.panel, open, Follow::Key(&mut p.cover_colors, "panel"));
+                ui.checkbox(&mut p.show_sidebar, "show sidebar");
+                ui.checkbox(&mut p.sidebar_right, "on the right");
+                ui.checkbox(&mut p.show_playlists_in_sidebar, "show playlists");
+                ui.add(egui::Slider::new(&mut p.sidebar_width, 150.0..=400.0).text("width"));
+                ui.add(egui::Slider::new(&mut p.sidebar_cover, 16.0..=64.0).text("playlist image size"));
+                ui.horizontal(|ui| {
+                    ui.label("selected tab color");
+                    let names = [("", "follow highlight setting"), ("accent", "accent"), ("surface", "surface"), ("text", "text"), ("muted", "muted"), ("cover", "album cover")];
+                    let cur = names.iter().find(|n| n.0 == p.nav_highlight).map(|n| n.1).unwrap_or("custom");
+                    egui::ComboBox::from_id_salt("nav_highlight").selected_text(cur).show_ui(ui, |ui| {
+                        for (k, l) in names {
+                            ui.selectable_value(&mut p.nav_highlight, k.to_string(), l);
+                        }
+                    });
+                });
+            }
+            Region::PlayerBar => {
+                let open = &mut self.open_picker;
+                let p = &mut self.ui;
+                color_row(ui, "pb_color", "color", &mut p.panel, open, Follow::Key(&mut p.cover_colors, "panel"));
+                ui.add(egui::Slider::new(&mut p.bar_height, 64.0..=140.0).text("height"));
+                ui.add(egui::Slider::new(&mut p.cover_size, 32.0..=100.0).text("cover size"));
+                ui.checkbox(&mut p.show_cover_in_bar, "show cover");
+                ui.add(egui::Slider::new(&mut p.bar_cover_spin, -180.0..=180.0).text("spin (deg/s, 0 = still)"));
+                ui.checkbox(&mut p.bar_cover_round, "circle");
+                ui.separator();
+                ui.label(RichText::new("glow").strong());
+                for (key, label) in [("bar_cover", "album cover glows"), ("play", "play button glows"), ("title", "song title glows"), ("artist", "artist glows")] {
+                    let g = p.glow.entry(key.to_string()).or_default();
+                    glow_editor(ui, &format!("pg_{key}"), label, g, open);
+                }
+            }
+            Region::RightPanel => {
+                let p = &mut self.ui;
+                ui.checkbox(&mut p.show_right_panel, "open by default");
+                ui.add(egui::Slider::new(&mut p.right_panel_width, 220.0..=560.0).text("width"));
+                ui.add(egui::Slider::new(&mut p.queue_cover, 20.0..=90.0).text("queue cover size"));
+                ui.checkbox(&mut p.split_panels, "separate panels");
+            }
+            Region::QueuePanel | Region::LyricsPanel | Region::InfoPanel => {
+                let i = match self.edit_target {
+                    Region::QueuePanel => 0,
+                    Region::LyricsPanel => 1,
+                    _ => 2,
+                };
+                let p = &mut self.ui;
+                let w = match i {
+                    0 => &mut p.queue_width,
+                    1 => &mut p.lyrics_width,
+                    _ => &mut p.info_width,
+                };
+                ui.add(egui::Slider::new(w, 220.0..=560.0).text("width"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut p.panel_sides[i], false, "right side");
+                    ui.radio_value(&mut p.panel_sides[i], true, "left side");
+                });
+                if i == 0 {
+                    ui.add(egui::Slider::new(&mut p.queue_cover, 20.0..=90.0).text("album cover size"));
+                }
+                ui.checkbox(&mut p.split_panels, "separate panels");
+            }
+            Region::Main => {
+                let open = &mut self.open_picker;
+                let p = &mut self.ui;
+                color_row(ui, "main_bg", "background", &mut p.background, open, Follow::Key(&mut p.cover_colors, "background"));
+                ui.checkbox(&mut p.view_fade, "fade between tabs");
+                if p.view_fade {
+                    ui.add(egui::Slider::new(&mut p.view_fade_ms, 60.0..=600.0).text("fade length (ms)"));
+                }
+                ui.add(egui::Slider::new(&mut p.row_height, 22.0..=72.0).text("row height"));
+                ui.add(egui::Slider::new(&mut p.album_tile_size, 100.0..=280.0).text("album tile size"));
+                ui.checkbox(&mut p.show_row_covers, "row covers");
+                ui.add(egui::Slider::new(&mut p.row_cover, 0.0..=90.0).text("song cover size (0 = automatic)"));
+                ui.checkbox(&mut p.show_track_numbers, "track numbers");
+                ui.checkbox(&mut p.show_album_column, "album column");
+                ui.checkbox(&mut p.show_duration_column, "duration column");
+            }
+            Region::FsGlobal | Region::FsBackground | Region::FsCover | Region::FsText | Region::FsLyrics | Region::FsBar => {
+                self.fs_inspector(ui)
+            }
+            Region::Icon(name) => {
+                let cur = self.ui.icons.get(&name).cloned();
+                ui.label(RichText::new(cur.as_deref().unwrap_or("built-in icon")).small().color(muted));
+                ui.horizontal(|ui| {
+                    let n = name.clone();
+                    if ui.button("use my own image or gif...").clicked() {
+                        self.pick_then(Kind::Image, move |a, p| {
+                            a.ui.icons.insert(n, p);
+                            a.theme_dirty = true;
+                        });
+                    }
+                    if cur.is_some() && ui.button("reset").clicked() {
+                        self.ui.icons.remove(&name);
+                    }
+                });
+                ui.add(egui::Slider::new(&mut self.ui.icon_scale, 0.6..=1.6).text("all icons size"));
+                ui.add(egui::Slider::new(&mut self.ui.icon_inactive_alpha, 0.0..=1.0).text("inactive icon opacity"));
+                ui.separator();
+                ui.label(RichText::new("other icons").small().color(muted));
+                ui.horizontal_wrapped(|ui| {
+                    for n in super::ICON_NAMES {
+                        if ui.small_button(n).clicked() {
+                            self.edit_target = Region::Icon(n.to_string());
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn sticker_inspector(&mut self, ui: &mut egui::Ui) {
+        let muted = c(self.ui.muted);
+        ui.label(RichText::new("use the \"add\" menu at the top for images, gifs and audio-reactive elements. drag an element to move it: it attaches to the panel it is dropped on and snaps to divider lines.").small().color(muted));
+        let mut delete = None;
+        for s in &self.ui.stickers {
+            let name = if s.kind == "image" {
+                std::path::Path::new(&s.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            } else {
+                super::widgets::kind_label(&s.kind).to_string()
+            };
+            if ui.selectable_label(self.sel_sticker == Some(s.id), name).clicked() {
+                self.sel_sticker = Some(s.id);
+            }
+        }
+        let bpm = self.bpm;
+        let screen = ui.ctx().screen_rect();
+        let mut reanchor: Option<(u64, String)> = None;
+        if let Some(id) = self.sel_sticker {
+            let open = &mut self.open_picker;
+            if let Some(s) = self.ui.stickers.iter_mut().find(|s| s.id == id) {
+                ui.separator();
+                ui.label(RichText::new(format!("attached to: {}", s.anchor.replace('_', " "))).small().color(muted));
+                ui.horizontal_wrapped(|ui| {
+                    for a in ["window", "top_bar", "sidebar", "main", "right_panel", "queue_panel", "lyrics_panel", "info_panel", "player_bar"] {
+                        if ui.small_button(a.replace('_', " ")).clicked() {
+                            reanchor = Some((id, a.to_string()));
+                        }
+                    }
+                });
+                let kind = s.kind.clone();
+                if kind == "image" {
+                    ui.label(RichText::new("filters").strong());
+                    ui.add(egui::Slider::new(&mut s.pixelate, 0.0..=40.0).text("pixel art (block size)"));
+                    if s.pixelate > 1.0 {
+                        ui.add(egui::Slider::new(&mut s.pixel_colors, 0..=64).text("pixel art colors (0 = all)"));
+                    }
+                    ui.add(egui::Slider::new(&mut s.blur, 0.0..=20.0).text("blur"));
+                    ui.checkbox(&mut s.grayscale, "grayscale");
+                    let mut tint = s.tint.is_some();
+                    if ui.checkbox(&mut tint, "color tint").changed() {
+                        s.tint = if tint { Some([255, 160, 255]) } else { None };
+                    }
+                    if let Some(tc) = s.tint.as_mut() {
+                        color_row(ui, &format!("el{id}_tint"), "tint color", tc, open, Follow::Key(&mut s.cover_follow, "tint"));
+                    }
+                    ui.separator();
+                } else {
+                    ui.label(RichText::new(super::widgets::kind_label(&kind)).strong());
+                    if kind != "text" {
+                        ui.add(egui::Slider::new(&mut s.w, 20.0..=1400.0).text("width"));
+                        ui.add(egui::Slider::new(&mut s.h, 6.0..=900.0).text("height"));
+                    } else {
+                        ui.add(egui::TextEdit::singleline(&mut s.text).hint_text("{title} - {artist}"));
+                        ui.add(egui::Slider::new(&mut s.font_size, 8.0..=120.0).text("font size"));
+                    }
+                    color_row(ui, &format!("el{id}_c1"), "color", &mut s.color, open, Follow::Key(&mut s.cover_follow, "color"));
+                    if kind != "cover" {
+                        ui.checkbox(&mut s.gradient, "gradient");
+                        if s.gradient {
+                            color_row(ui, &format!("el{id}_c2"), "second color", &mut s.color2, open, Follow::Key(&mut s.cover_follow, "color2"));
+                        }
+                        ui.checkbox(&mut s.rainbow, "rainbow");
+                    }
+                    if matches!(kind.as_str(), "bars" | "radial" | "mountain" | "dots") {
+                        ui.add(egui::Slider::new(&mut s.count, 4..=128).text("count"));
+                    }
+                    if matches!(kind.as_str(), "bars" | "radial") {
+                        ui.add(egui::Slider::new(&mut s.gap, 0.0..=0.9).text("gap"));
+                    }
+                    if matches!(kind.as_str(), "bars" | "wave") {
+                        ui.checkbox(&mut s.mirror, "mirror");
+                    }
+                    if matches!(kind.as_str(), "bars") {
+                        ui.checkbox(&mut s.rounded, "rounded tips");
+                    }
+                    if kind == "cover" {
+                        ui.checkbox(&mut s.rounded, "circle (vinyl)");
+                    }
+                    if matches!(kind.as_str(), "wave" | "ring" | "mountain") {
+                        ui.add(egui::Slider::new(&mut s.thickness, 1.0..=14.0).text("line thickness"));
+                    }
+                    if matches!(kind.as_str(), "radial" | "cover") {
+                        ui.add(egui::Slider::new(&mut s.spin, -180.0..=180.0).text("spin (deg/s)"));
+                    }
+                    if !matches!(kind.as_str(), "text" | "cover") {
+                        ui.add(egui::Slider::new(&mut s.gain, 0.2..=4.0).text("sensitivity"));
+                    }
+                    if matches!(kind.as_str(), "bars" | "mountain" | "radial" | "dots") {
+                        ui.add(egui::Slider::new(&mut s.smooth, 0.0..=1.0).text("smoothing"));
+                    }
+                    ui.separator();
+                }
+                ui.add(egui::Slider::new(&mut s.scale, 0.05..=4.0).text("scale"));
+                ui.add(egui::Slider::new(&mut s.off_x, -600.0..=600.0).text("offset x (px)"));
+                ui.add(egui::Slider::new(&mut s.off_y, -600.0..=600.0).text("offset y (px)"));
+                if kind != "text" {
+                    ui.add(egui::Slider::new(&mut s.rotation, -180.0..=180.0).text("rotation"));
+                }
+                ui.add(egui::Slider::new(&mut s.opacity, 0.0..=1.0).text("opacity"));
+                glow_editor(ui, &format!("el{id}"), "glow", &mut s.glow, open);
+                ui.checkbox(&mut s.front, "in front");
+                ui.checkbox(&mut s.snap, "snap to dividers");
+                ui.horizontal(|ui| {
+                    ui.label("pivot");
+                    ui.radio_value(&mut s.origin, 0, "bottom");
+                    ui.radio_value(&mut s.origin, 1, "center");
+                    ui.radio_value(&mut s.origin, 2, "top");
+                });
+                ui.separator();
+                ui.label(RichText::new("dance").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.dance, 0, "off");
+                    ui.radio_value(&mut s.dance, 1, "beat");
+                    ui.radio_value(&mut s.dance, 2, "volume");
+                    ui.radio_value(&mut s.dance, 3, "bass");
+                    ui.radio_value(&mut s.dance, 4, "vocals");
+                    ui.radio_value(&mut s.dance, 5, "high sounds");
+                });
+                if s.dance != 0 {
+                    ui.add(egui::Slider::new(&mut s.dance_amount, 0.0..=0.6).text("height change"));
+                    ui.add(egui::Slider::new(&mut s.dance_bounce, 0.0..=1.0).text("bounciness"));
+                    ui.add(egui::Slider::new(&mut s.dance_squash, 0.0..=1.0).text("squash"));
+                    ui.label(
+                        RichText::new(if bpm > 0.0 { format!("detected tempo about {bpm:.0} bpm") } else { "play a song to detect the tempo".to_string() })
+                            .small()
+                            .color(muted),
+                    );
+                }
+                if ui.button("delete element").clicked() {
+                    delete = Some(id);
+                }
+            }
+        }
+        if let Some((id, a)) = reanchor {
+            if let Some(s) = self.ui.stickers.iter().find(|s| s.id == id).cloned() {
+                let pv = self.sticker_pivot(&s, screen);
+                self.set_anchor(id, pv, &a, screen);
+            }
+        }
+        if let Some(id) = delete {
+            self.ui.stickers.retain(|s| s.id != id);
+            self.sel_sticker = None;
+        }
+    }
+
+    fn font_picker(&mut self, ui: &mut egui::Ui) {
+        let current = if self.ui.font_path.is_empty() {
+            "system default".to_string()
+        } else if self.ui.font_path == "@builtin" {
+            "built in".to_string()
+        } else if self.ui.font_path == "@montserrat" {
+            "Montserrat".to_string()
+        } else {
+            std::path::Path::new(&self.ui.font_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        if ui.button(format!("font: {current}")).clicked() {
+            self.open_picker = if self.open_picker.as_deref() == Some("font") { None } else { Some("font".into()) };
+        }
+        if self.open_picker.as_deref() == Some("font") {
+            ui.add(egui::TextEdit::singleline(&mut self.font_filter).hint_text("search fonts"));
+            if ui.selectable_label(self.ui.font_path.is_empty(), "system default").clicked() {
+                self.ui.font_path.clear();
+            }
+            if ui.selectable_label(self.ui.font_path == "@montserrat", "Montserrat").clicked() {
+                self.ui.font_path = "@montserrat".into();
+            }
+            if ui.selectable_label(self.ui.font_path == "@builtin", "built in").clicked() {
+                self.ui.font_path = "@builtin".into();
+            }
+            let q = self.font_filter.to_lowercase();
+            let list: Vec<usize> = (0..self.fonts.len())
+                .filter(|&i| q.is_empty() || self.fonts[i].0.to_lowercase().contains(&q))
+                .collect();
+            egui::ScrollArea::vertical()
+                .id_salt("fontlist")
+                .max_height(220.0)
+                .show_rows(ui, 22.0, list.len(), |ui, range| {
+                    for r in range {
+                        let (name, path) = &self.fonts[list[r]];
+                        if ui.selectable_label(self.ui.font_path == *path, name).clicked() {
+                            self.ui.font_path = path.clone();
+                        }
+                    }
+                });
+            if ui.button("choose a font file...").clicked() {
+                self.pick_then(Kind::Font, |a, p| {
+                    a.ui.font_path = p;
+                    a.theme_dirty = true;
+                });
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+name: macOS build
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools for the mp3 encoder
+        run: brew install autoconf automake libtool
+      - name: Rust
+        run: rustup update stable && rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sloppify-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/sloppify
+
+  bundle:
+    needs: build
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sloppify-*
+      - name: Universal binary, app and dmg
+        run: |
+          lipo -create -output sloppify \
+            sloppify-aarch64-apple-darwin/sloppify sloppify-x86_64-apple-darwin/sloppify
+          mkdir out
+          macos/build-app.sh sloppify out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sloppify-macos
+          path: out/Sloppify.dmg
+      - name: Attach the dmg to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/Sloppify.dmg
