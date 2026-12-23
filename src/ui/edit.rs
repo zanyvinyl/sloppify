@@ -7,6 +7,11 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, LayerId, Order, Pos2, 
 
 const PANELS: [&str; 8] = ["top_bar", "sidebar", "right_panel", "queue_panel", "lyrics_panel", "info_panel", "player_bar", "main"];
 
+/// The height of a button in the edit bar.
+fn bar_height(ui: &egui::Ui) -> f32 {
+    (ui.text_style_height(&egui::TextStyle::Button) + ui.spacing().button_padding.y * 2.0).max(ui.spacing().interact_size.y)
+}
+
 fn label_of(r: &Region) -> String {
     match r {
         Region::Global => "global style".into(),
@@ -22,6 +27,7 @@ fn label_of(r: &Region) -> String {
         Region::InfoPanel => "info panel".into(),
         Region::Main => "main area".into(),
         Region::Icon(n) => format!("icon: {n}"),
+        Region::AllIcons => "all icons".into(),
         Region::FsGlobal => "fullscreen layout".into(),
         Region::FsBackground => "fullscreen background".into(),
         Region::FsCover => "fullscreen cover".into(),
@@ -732,6 +738,8 @@ impl App {
                 if fs_mode {
                     // the fullscreen player has its own layout: only its parts are offered
                     ui.horizontal(|ui| {
+                        // as tall as the buttons from the start, so the text sits level with them
+                        ui.set_min_height(bar_height(ui));
                         ui.label(RichText::new("edit mode").strong().color(accent));
                         ui.label("fullscreen layout");
                         ui.separator();
@@ -748,6 +756,9 @@ impl App {
                             }
                         }
                         ui.separator();
+                        if ui.selectable_label(self.edit_target == Region::AllIcons, "icons").clicked() {
+                            self.edit_target = Region::AllIcons;
+                        }
                         self.add_menu(ui);
                         if ui.selectable_label(self.edit_target == Region::Stickers, "elements").clicked() {
                             self.edit_target = Region::Stickers;
@@ -767,6 +778,8 @@ impl App {
                     return;
                 }
                 ui.horizontal(|ui| {
+                    // as tall as the buttons from the start, so the text sits level with them
+                    ui.set_min_height(bar_height(ui));
                     ui.label(RichText::new("edit mode").strong().color(accent));
                     ui.label("click anything to change it");
                     ui.separator();
@@ -780,6 +793,9 @@ impl App {
                     }
                     if ui.button("stickers").clicked() {
                         self.edit_target = Region::Stickers;
+                    }
+                    if ui.button("icons").clicked() {
+                        self.edit_target = Region::AllIcons;
                     }
                     ui.separator();
                     if ui.button("save profile").clicked() {
@@ -853,6 +869,7 @@ impl App {
                     ui.checkbox(&mut p.dynamic_color, "highlights follow the cover");
                     ui.checkbox(&mut p.dynamic_accent, "icons follow the cover");
                     ui.add(egui::Slider::new(&mut p.panel_opacity, 0.0..=1.0).text("panel opacity"));
+                    ui.add(egui::Slider::new(&mut p.button_opacity, 0.0..=1.0).text("button opacity"));
                     ui.separator();
                     ui.label(RichText::new("buttons").strong());
                     ui.horizontal(|ui| {
@@ -1100,16 +1117,108 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.ui.icon_scale, 0.6..=1.6).text("all icons size"));
                 ui.add(egui::Slider::new(&mut self.ui.icon_inactive_alpha, 0.0..=1.0).text("inactive icon opacity"));
                 ui.separator();
-                ui.label(RichText::new("other icons").small().color(muted));
-                ui.horizontal_wrapped(|ui| {
-                    for n in super::ICON_NAMES {
-                        if ui.small_button(n).clicked() {
-                            self.edit_target = Region::Icon(n.to_string());
-                        }
-                    }
+                if ui.button("see all icons").clicked() {
+                    self.edit_target = Region::AllIcons;
+                }
+            }
+            Region::AllIcons => self.all_icons(ui),
+        }
+    }
+
+    fn all_icons(&mut self, ui: &mut egui::Ui) {
+        let muted = c(self.ui.muted);
+        let text = c(self.ui.text);
+        ui.horizontal(|ui| {
+            ui.label("icon pack");
+            let cur = super::ICON_PACKS.iter().find(|p| p.0 == self.ui.icon_pack).map(|p| p.1).unwrap_or("default");
+            egui::ComboBox::from_id_salt("icon_pack").selected_text(cur).show_ui(ui, |ui| {
+                for (key, label) in super::ICON_PACKS {
+                    ui.selectable_value(&mut self.ui.icon_pack, key.to_string(), label);
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("import pack (.zico)...").clicked() {
+                self.pick_then(Kind::IconPack, |a, p| a.import_icon_pack(&p));
+            }
+            if ui.button("export pack...").clicked() {
+                let (style, icons) = (self.ui.icon_pack.clone(), self.ui.icons.clone());
+                self.pick_then(Kind::SaveIconPack, move |a, dest| match crate::zico::export(&style, &icons, &dest) {
+                    Ok(saved) => a.say(format!("icon pack saved to {saved}")),
+                    Err(e) => a.say(format!("export failed: {e}")),
                 });
             }
+            if ui.button("load from a folder...").clicked() {
+                self.pick_then(Kind::Folder, |a, dir| a.load_icon_pack(&dir));
+            }
+            if !self.ui.icons.is_empty() && ui.button("reset all").clicked() {
+                self.ui.icons.clear();
+            }
+        });
+        ui.label(RichText::new("a folder of images named after the icons (play.png, next.gif...) can be loaded and then exported as a pack").small().color(muted));
+        ui.separator();
+        egui::Grid::new("all_icons").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+            for name in super::ICON_NAMES {
+                let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                let custom = self.ui.icons.get(name).cloned();
+                let time = ui.ctx().input(|i| i.time);
+                let picture = custom.as_ref().and_then(|p| self.anim(p, 128, 0.0)).map(|a| (a.at(time).id(), a.size, a.animated()));
+                match picture {
+                    Some((id, [w, h], animated)) => {
+                        let fit = 22.0 / w.max(h).max(1) as f32;
+                        let area = Rect::from_center_size(rect.center(), vec2(w as f32 * fit, h as f32 * fit));
+                        egui::Image::new((id, area.size())).paint_at(ui, area);
+                        if animated {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    None => super::icons::paint_icon(ui.painter(), name, rect.center(), 8.0, text),
+                }
+                ui.label(name.replace('_', " "));
+                if ui.button("change").clicked() {
+                    self.pick_then(Kind::Image, move |a, p| {
+                        a.ui.icons.insert(name.to_string(), p);
+                        a.theme_dirty = true;
+                    });
+                }
+                if custom.is_some() {
+                    if ui.button("reset").clicked() {
+                        self.ui.icons.remove(name);
+                    }
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    fn import_icon_pack(&mut self, path: &str) {
+        match crate::zico::import(path, &super::ICON_NAMES) {
+            Ok(pack) => {
+                self.say(format!("icon pack loaded ({} pictures)", pack.icons.len()));
+                self.ui.icon_pack = pack.style;
+                self.ui.icons = pack.icons;
+                self.theme_dirty = true;
+            }
+            Err(e) => self.say(format!("could not load that pack: {e}")),
         }
+    }
+
+    /// Takes every picture in a folder that is named after an icon.
+    fn load_icon_pack(&mut self, dir: &str) {
+        let mut found = 0;
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let part = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let (name, ext) = (part(path.file_stem()), part(path.extension()));
+            if crate::zico::PICTURES.contains(&ext.as_str()) && super::ICON_NAMES.contains(&name.as_str()) {
+                self.ui.icons.insert(name, path.to_string_lossy().to_string());
+                found += 1;
+            }
+        }
+        self.theme_dirty = true;
+        self.say(if found == 0 { "no pictures in that folder are named after an icon".to_string() } else { format!("loaded {found} icons") });
     }
 
     fn sticker_inspector(&mut self, ui: &mut egui::Ui) {
@@ -1256,57 +1365,6 @@ impl App {
         if let Some(id) = delete {
             self.stickers_mut().retain(|s| s.id != id);
             self.sel_sticker = None;
-        }
-    }
-
-    fn font_picker(&mut self, ui: &mut egui::Ui) {
-        let current = if self.ui.font_path.is_empty() {
-            "system default".to_string()
-        } else if self.ui.font_path == "@builtin" {
-            "built in".to_string()
-        } else if self.ui.font_path == "@montserrat" {
-            "Montserrat".to_string()
-        } else {
-            std::path::Path::new(&self.ui.font_path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default()
-        };
-        if ui.button(format!("font: {current}")).clicked() {
-            self.open_picker = if self.open_picker.as_deref() == Some("font") { None } else { Some("font".into()) };
-        }
-        if self.open_picker.as_deref() == Some("font") {
-            ui.add(egui::TextEdit::singleline(&mut self.font_filter).hint_text("search fonts"));
-            if ui.selectable_label(self.ui.font_path.is_empty(), "system default").clicked() {
-                self.ui.font_path.clear();
-            }
-            if ui.selectable_label(self.ui.font_path == "@montserrat", "Montserrat").clicked() {
-                self.ui.font_path = "@montserrat".into();
-            }
-            if ui.selectable_label(self.ui.font_path == "@builtin", "built in").clicked() {
-                self.ui.font_path = "@builtin".into();
-            }
-            let q = self.font_filter.to_lowercase();
-            let list: Vec<usize> = (0..self.fonts.len())
-                .filter(|&i| q.is_empty() || self.fonts[i].0.to_lowercase().contains(&q))
-                .collect();
-            egui::ScrollArea::vertical()
-                .id_salt("fontlist")
-                .max_height(220.0)
-                .show_rows(ui, 22.0, list.len(), |ui, range| {
-                    for r in range {
-                        let (name, path) = &self.fonts[list[r]];
-                        if ui.selectable_label(self.ui.font_path == *path, name).clicked() {
-                            self.ui.font_path = path.clone();
-                        }
-                    }
-                });
-            if ui.button("choose a font file...").clicked() {
-                self.pick_then(Kind::Font, |a, p| {
-                    a.ui.font_path = p;
-                    a.theme_dirty = true;
-                });
-            }
         }
     }
 }

@@ -36,7 +36,8 @@ impl App {
         if matches!(tex, Some((_, _, true))) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let fallback = c(self.ui.surface);
+        let solid = self.ui.button_opacity.clamp(0.0, 1.0);
+        let fallback = c(self.ui.surface).gamma_multiply(solid);
         let layers: Vec<LayerId> = std::iter::once(LayerId::background())
             .chain(ctx.memory(|m| m.layer_ids().collect::<Vec<_>>()))
             .collect();
@@ -60,7 +61,8 @@ impl App {
                                         0 => Color32::from_gray(235),
                                         1 => Color32::WHITE,
                                         _ => Color32::from_gray(180),
-                                    };
+                                    }
+                                    .gamma_multiply(solid);
                                     r.fill_texture_id = tid;
                                     r.uv = cover_uv(r.rect, size[0] as f32, size[1] as f32);
                                 }

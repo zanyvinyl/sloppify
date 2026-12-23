@@ -12,6 +12,8 @@ pub enum Kind {
     SaveProfile,
     SaveTtml,
     SaveLrc,
+    IconPack,
+    SaveIconPack,
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -57,12 +59,15 @@ pub fn applescript(kind: Kind) -> String {
         Kind::SaveProfile => ("save profile", None),
         Kind::SaveTtml | Kind::SaveLrc => ("save lyrics", None),
         Kind::Folder => ("choose a music folder", None),
+        Kind::IconPack => ("choose an icon pack", Some("\"zico\"")),
+        Kind::SaveIconPack => ("save icon pack", None),
     };
     match kind {
         Kind::Folder => format!("POSIX path of (choose folder with prompt \"{title}\")"),
         Kind::SaveProfile => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"profile.zcfg\")"),
         Kind::SaveTtml => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.ttml\")"),
         Kind::SaveLrc => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.lrc\")"),
+        Kind::SaveIconPack => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"icons.zico\")"),
         _ => format!("POSIX path of (choose file with prompt \"{title}\" of type {{{}}})", types.unwrap_or("")),
     }
 }
@@ -97,6 +102,8 @@ pub fn powershell_script(kind: Kind) -> String {
         Kind::SaveTtml => ("save lyrics", "TTML lyrics|*.ttml"),
         Kind::SaveLrc => ("save lyrics", "LRC lyrics|*.lrc"),
         Kind::Folder => ("choose a music folder", ""),
+        Kind::IconPack => ("choose an icon pack", "Icon packs|*.zico"),
+        Kind::SaveIconPack => ("save icon pack", "Icon packs|*.zico"),
     };
     // UTF-8 output keeps paths with accents or other alphabets intact; the invisible top-most form makes the dialog appear in front
     let head = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;\
@@ -105,6 +112,11 @@ $o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};";
         Kind::Folder => format!(
             "$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.Description='{title}';\
 if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.SelectedPath}}"
+        ),
+        Kind::SaveIconPack => format!(
+            "$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='{title}';$d.Filter='{filter}';\
+$d.FileName='icons.zico';$d.DefaultExt='zico';$d.OverwritePrompt=$true;\
+if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
         ),
         Kind::SaveProfile => format!(
             "$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='{title}';$d.Filter='{filter}';\
@@ -200,6 +212,18 @@ fn pick_unix(kind: Kind) -> Result<Option<String>, String> {
             vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/lyrics.lrc")],
             vec!["--getsavefilename".into(), format!("{home}/lyrics.lrc")],
             "*.lrc|LRC lyrics",
+        ),
+        Kind::IconPack => (
+            "choose an icon pack",
+            vec!["--file-filter=Icon packs | *.zico".into()],
+            vec!["--getopenfilename".into(), home.clone()],
+            "*.zico|icon packs",
+        ),
+        Kind::SaveIconPack => (
+            "save icon pack",
+            vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/icons.zico")],
+            vec!["--getsavefilename".into(), format!("{home}/icons.zico")],
+            "*.zico|icon packs",
         ),
     };
     let mut zen = vec!["--file-selection".to_string(), format!("--title={title}")];

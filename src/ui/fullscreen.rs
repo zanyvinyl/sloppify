@@ -57,7 +57,7 @@ struct Geo {
 fn target_ok(r: &Region) -> bool {
     matches!(
         r,
-        Region::FsGlobal | Region::FsBackground | Region::FsCover | Region::FsText | Region::FsLyrics | Region::FsBar | Region::Icon(_) | Region::SeekBar | Region::Stickers
+        Region::FsGlobal | Region::FsBackground | Region::FsCover | Region::FsText | Region::FsLyrics | Region::FsBar | Region::Icon(_) | Region::AllIcons | Region::SeekBar | Region::Stickers
     )
 }
 

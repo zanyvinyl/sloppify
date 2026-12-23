@@ -25,6 +25,7 @@ mod theme;
 mod ytmeta;
 mod ui;
 mod zcfg;
+mod zico;
 
 use eframe::egui;
 

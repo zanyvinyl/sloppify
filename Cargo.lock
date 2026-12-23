@@ -3441,7 +3441,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sloppify"
-version = "0.4.2"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "dirs",
@@ -3554,8 +3554,6 @@ dependencies = [
 [[package]]
 name = "souvlaki"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea4544ba17df4ac03d6503ae8abba19adad3ae89203a425945dc4c12d7790bfa"
 dependencies = [
  "block",
  "cocoa",

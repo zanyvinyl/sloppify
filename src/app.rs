@@ -127,6 +127,8 @@ pub enum Region {
     InfoPanel,
     Main,
     Icon(String),
+    /// every icon in one place
+    AllIcons,
     /// the fullscreen player has its own set of regions (edit mode edits its separate layout)
     FsGlobal,
     FsBackground,
@@ -237,6 +239,8 @@ pub enum Act {
     /// colour of the line of group number `usize` (None = automatic)
     GroupColor(usize, Option<[u8; 3]>),
     OpenMatch(usize),
+    Info(String),
+    Share(String),
     /// copy songs from the server into the first music folder
     SaveRemote(Vec<usize>),
     EditMeta(Vec<usize>),
@@ -293,6 +297,12 @@ pub struct App {
     pub last_tick: Instant,
     pub played: f32,
     pub scrobbled: bool,
+    /// whether this listen has been added to the play count
+    pub counted: bool,
+    /// how often each song (by path) has been listened to
+    pub plays: HashMap<String, config::PlayStat>,
+    pub song_info: Option<crate::ui::SongInfo>,
+    pub share: Option<crate::ui::Share>,
     pub started_unix: i64,
     pub seeking: Option<f32>,
 
@@ -359,8 +369,6 @@ pub struct App {
     pub dropped: Vec<String>,
 
     pub edit_mode: bool,
-    /// when play / pause was last switched
-    pause_changed: Instant,
     pub resume: crate::ui::Resume,
     pub edit_target: Region,
     pub regions: Vec<(Region, egui::Rect)>,
@@ -588,6 +596,10 @@ impl App {
             last_tick: Instant::now(),
             played: 0.0,
             scrobbled: false,
+            counted: false,
+            plays: config::load("plays.json"),
+            song_info: None,
+            share: None,
             started_unix: 0,
             seeking: None,
             matches,
@@ -640,7 +652,6 @@ impl App {
             right_tab: RightTab::Queue,
             dropped: vec![],
             edit_mode: false,
-            pause_changed: Instant::now(),
             resume: Default::default(),
             edit_target: Region::Global,
             regions: vec![],
@@ -1325,6 +1336,7 @@ impl App {
     fn begin_track(&mut self, track: Track) {
         self.played = 0.0;
         self.scrobbled = false;
+        self.counted = false;
         self.started_unix = now_unix();
         self.last_tick = Instant::now();
         self.cover = None;
@@ -1466,7 +1478,6 @@ impl App {
             }
         }
         self.paused = !was_paused;
-        self.pause_changed = Instant::now();
         self.last_tick = Instant::now();
         self.sync_discord();
         self.sync_media();
@@ -1610,16 +1621,12 @@ impl App {
 
     fn handle_media(&mut self, e: MediaControlEvent) {
         match e {
-            // The system only learns that we paused or resumed up to a second later. A button pressed
-            // again in that time still sends the old request, so it counts as "the other one".
-            MediaControlEvent::Play | MediaControlEvent::Pause => {
-                let wants_pause = matches!(e, MediaControlEvent::Pause);
-                let just_changed = self.pause_changed.elapsed() < Duration::from_millis(1500);
-                if wants_pause != self.paused || just_changed {
+            MediaControlEvent::Play => {
+                if self.paused {
                     self.toggle_pause();
                 }
             }
-            MediaControlEvent::Stop => {
+            MediaControlEvent::Pause | MediaControlEvent::Stop => {
                 if !self.paused {
                     self.toggle_pause();
                 }
@@ -1908,6 +1915,8 @@ impl App {
                 }
             }
             Act::OpenMatch(i) => self.open_match_win(i),
+            Act::Info(p) => self.open_song_info(&p),
+            Act::Share(p) => self.share_song(&p),
             Act::SaveRemote(idx) => self.save_remote(&idx),
             Act::EditMeta(idx) => self.open_meta_win(&idx),
             Act::RenamePlaylist(i) => {
@@ -2523,6 +2532,19 @@ impl App {
             1 => self.advance_after_transition(),
             2 => self.next_track(false),
             _ => {}
+        }
+        // a listen counts after half the song, or four minutes of a long one
+        if !self.counted {
+            let dur = self.duration();
+            if dur > 0.0 && self.played >= (dur * 0.5).min(240.0) {
+                self.counted = true;
+                if let Some(t) = self.queue.current.as_ref() {
+                    let stat = self.plays.entry(t.path.clone()).or_default();
+                    stat.count += 1;
+                    stat.last = now_unix() as u64;
+                    config::save("plays.json", &self.plays);
+                }
+            }
         }
         if !self.scrobbled && self.settings.scrobble && self.scrobbling() {
             let dur = self.duration();

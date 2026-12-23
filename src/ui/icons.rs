@@ -1,16 +1,47 @@
 use crate::app::{App, Region};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use eframe::egui::{self, pos2, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-pub const ICON_NAMES: [&str; 18] = [
+pub const ICON_NAMES: [&str; 21] = [
     "play", "pause", "prev", "next", "shuffle", "repeat", "repeat_one", "queue", "lyrics", "discord",
     "volume", "settings", "edit", "like", "info", "tools", "fullscreen", "fullscreen_exit",
+    "profile", "plus", "trash",
 ];
 
+/// The built-in icon packs: (saved name, shown name).
+pub const ICON_PACKS: [(&str, &str); 4] = [("", "default"), ("thin", "thin"), ("bold", "bold"), ("outline", "outline")];
+
+static PACK: AtomicU8 = AtomicU8::new(0);
+
+/// Picks how the built-in icons are drawn.
+pub fn set_icon_pack(name: &str) {
+    PACK.store(ICON_PACKS.iter().position(|p| p.0 == name).unwrap_or(0) as u8, Relaxed);
+}
+
 pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
-    let st = Stroke::new((r * 0.16).max(1.4), col);
+    let pack = ICON_PACKS[PACK.load(Relaxed) as usize % ICON_PACKS.len()].0;
+    let weight = match pack {
+        "thin" | "outline" => 0.6,
+        "bold" => 1.7,
+        _ => 1.0,
+    };
+    let outline = pack == "outline";
+    let st = Stroke::new((r * 0.16).max(1.4) * weight, col);
     let pt = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
     let tri = |a: Pos2, b: Pos2, d: Pos2| {
-        p.add(Shape::convex_polygon(vec![a, b, d], col, Stroke::NONE));
+        if outline {
+            p.add(Shape::closed_line(vec![a, b, d], st));
+        } else {
+            p.add(Shape::convex_polygon(vec![a, b, d], col, Stroke::NONE));
+        }
+    };
+    // a solid bar, or only its edge in the outline pack
+    let bar = |area: Rect, rounding: f32| {
+        if outline {
+            p.rect_stroke(area, rounding, st);
+        } else {
+            p.rect_filled(area, rounding, col);
+        }
     };
     let line = |pts: Vec<Pos2>| {
         p.add(Shape::line(pts, st));
@@ -18,15 +49,15 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
     match name {
         "play" => tri(pt(-0.55, -0.85), pt(-0.55, 0.85), pt(0.9, 0.0)),
         "pause" => {
-            p.rect_filled(Rect::from_min_max(pt(-0.7, -0.8), pt(-0.15, 0.8)), 1.0, col);
-            p.rect_filled(Rect::from_min_max(pt(0.15, -0.8), pt(0.7, 0.8)), 1.0, col);
+            bar(Rect::from_min_max(pt(-0.7, -0.8), pt(-0.15, 0.8)), 1.0);
+            bar(Rect::from_min_max(pt(0.15, -0.8), pt(0.7, 0.8)), 1.0);
         }
         "prev" => {
-            p.rect_filled(Rect::from_min_max(pt(-0.9, -0.8), pt(-0.6, 0.8)), 0.5, col);
+            bar(Rect::from_min_max(pt(-0.9, -0.8), pt(-0.6, 0.8)), 0.5);
             tri(pt(0.9, -0.8), pt(0.9, 0.8), pt(-0.5, 0.0));
         }
         "next" => {
-            p.rect_filled(Rect::from_min_max(pt(0.6, -0.8), pt(0.9, 0.8)), 0.5, col);
+            bar(Rect::from_min_max(pt(0.6, -0.8), pt(0.9, 0.8)), 0.5);
             tri(pt(-0.9, -0.8), pt(-0.9, 0.8), pt(0.5, 0.0));
         }
         "shuffle" => {
@@ -61,7 +92,7 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
             p.circle_filled(pt(0.4, 0.02), r * 0.17, col);
         }
         "volume" => {
-            p.rect_filled(Rect::from_min_max(pt(-1.0, -0.35), pt(-0.5, 0.35)), 0.5, col);
+            bar(Rect::from_min_max(pt(-1.0, -0.35), pt(-0.5, 0.35)), 0.5);
             p.add(Shape::convex_polygon(vec![pt(-0.5, -0.35), pt(0.1, -0.8), pt(0.1, 0.8), pt(-0.5, 0.35)], col, Stroke::NONE));
             line(vec![pt(0.4, -0.35), pt(0.55, 0.0), pt(0.4, 0.35)]);
             line(vec![pt(0.7, -0.6), pt(0.95, 0.0), pt(0.7, 0.6)]);
@@ -69,7 +100,7 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
         "settings" => {
             p.circle_stroke(c, r * 0.58, st);
             p.circle_stroke(c, r * 0.22, st);
-            let thick = Stroke::new(r * 0.32, col);
+            let thick = Stroke::new(r * 0.32 * weight, col);
             for k in 0..8 {
                 let a = k as f32 * std::f32::consts::TAU / 8.0;
                 let d = Vec2::new(a.cos(), a.sin());
@@ -77,7 +108,7 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
             }
         }
         "edit" => {
-            p.line_segment([pt(-0.55, 0.55), pt(0.65, -0.65)], Stroke::new(r * 0.38, col));
+            p.line_segment([pt(-0.55, 0.55), pt(0.65, -0.65)], Stroke::new(r * 0.38 * weight, col));
             tri(pt(-0.95, 0.95), pt(-0.9, 0.45), pt(-0.45, 0.9));
         }
         "like" => {
@@ -96,7 +127,7 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
         }
         "tools" => {
             // a wrench: a thick handle and an open ring at the top right
-            p.line_segment([pt(-0.75, 0.75), pt(0.1, -0.1)], Stroke::new((r * 0.3).max(2.0), col));
+            p.line_segment([pt(-0.75, 0.75), pt(0.1, -0.1)], Stroke::new((r * 0.3).max(2.0) * weight, col));
             let centre = (0.42_f32, -0.42_f32);
             let arc: Vec<Pos2> = (0..=18)
                 .map(|i| {
@@ -212,7 +243,7 @@ impl App {
                 }
             }
             if !drawn {
-                ui.painter().rect_filled(r, rounding, b);
+                ui.painter().rect_filled(r, rounding, b.gamma_multiply(self.ui.button_opacity.clamp(0.0, 1.0)));
             }
         }
         let glyph = size * if bg.is_some() { 0.24 } else { 0.3 } * k * self.ui.icon_scale;

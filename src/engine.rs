@@ -75,6 +75,8 @@ struct Global {
 
 /// samples this quiet (of 32767, about -80 dB) count as no sound at all
 const SILENT: u16 = 3;
+/// a song's opening counts as silent up to about -60 dB
+const QUIET_START: u16 = 33;
 
 /// The frame after the last one with any sound in it.
 fn sound_end(path: &str) -> Option<u64> {
@@ -185,7 +187,7 @@ impl Voice {
     fn skip_silence(&mut self) {
         for _ in 0..self.rate as u64 * 30 {
             let frame: Vec<i16> = (0..self.ch).filter_map(|_| self.inner.next()).collect();
-            if frame.len() < self.ch as usize || frame.iter().any(|s| s.unsigned_abs() > SILENT) {
+            if frame.len() < self.ch as usize || frame.iter().any(|s| s.unsigned_abs() > QUIET_START) {
                 self.head = frame.into_iter().rev().collect();
                 return;
             }
@@ -245,7 +247,7 @@ impl Iterator for Voice {
                 if go {
                     self.started = true;
                     self.sh.started.store(true, Relaxed);
-                    if self.sh.skip_lead.load(Relaxed) && self.g.trim.load(Relaxed) && !self.seeking {
+                    if self.sh.skip_lead.load(Relaxed) && self.g.trim.load(Relaxed) && !self.seeking && self.sh.frames.load(Relaxed) == 0 {
                         self.skip_silence();
                     }
                 }
@@ -446,6 +448,7 @@ impl Engine {
     pub fn play_now(&mut self, path: &str) -> Result<(), String> {
         let slot = self.make_voice(path, None, true)?;
         slot.sh.ramp_ms.store(self.fade_ms, Relaxed);
+        slot.sh.skip_lead.store(true, Relaxed);
         if let Some(old) = self.cur.take() {
             self.fade_out(&old, self.fade_ms);
         }

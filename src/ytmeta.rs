@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Words that mark a bracketed part of a video title as being about the video, not the song.
 const NOISE: [&str; 10] = ["official", "video", "audio", "lyric", "visualizer", "visualiser", "m/v", "hd", "4k", "full song"];
 
-fn strip_noise(s: &str) -> String {
+pub(crate) fn strip_noise(s: &str) -> String {
     let mut out = s.to_string();
     for (open, close) in [('(', ')'), ('[', ']'), ('【', '】')] {
         let mut from = 0;
@@ -35,7 +35,7 @@ fn strip_noise(s: &str) -> String {
 }
 
 /// only letters and digits, lower case: for comparing names
-fn key(s: &str) -> String {
+pub(crate) fn key(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
 

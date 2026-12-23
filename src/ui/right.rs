@@ -63,6 +63,8 @@ struct QOut {
     remove: Option<(bool, usize)>,
     play_next: Option<(bool, usize)>,
     like: Option<String>,
+    info: Option<String>,
+    share: Option<String>,
     add_pl: Option<(usize, String)>,
     enqueue: Option<Vec<usize>>,
     toggle_spin: Option<String>,
@@ -185,6 +187,14 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
             }
         }
         ui.separator();
+        if ui.button("more info").clicked() {
+            out.info = Some(t.path.clone());
+            ui.close_menu();
+        }
+        if super::shareable(t) && ui.button("share").clicked() {
+            out.share = Some(t.path.clone());
+            ui.close_menu();
+        }
         if ui.button("remove from queue").clicked() {
             out.remove = Some((user, i));
             ui.close_menu();
@@ -898,6 +908,12 @@ impl App {
 
         if clear_user {
             self.queue.user.clear();
+        }
+        if let Some(p) = out.info.take() {
+            self.open_song_info(&p);
+        }
+        if let Some(p) = out.share.take() {
+            self.share_song(&p);
         }
         if let Some(p) = out.toggle_spin.take() {
             crate::config::SongFlags::toggle(&mut self.flags.spin, &[p]);

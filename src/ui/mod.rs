@@ -1,5 +1,6 @@
 mod bar;
 mod edit;
+mod fontpick;
 mod fullscreen;
 mod glow;
 mod icons;
@@ -11,10 +12,12 @@ mod profile;
 mod right;
 mod settings;
 mod skin;
+mod songinfo;
 mod sidebar;
 mod tools;
 mod topbar;
 mod widgets;
+pub use songinfo::{shareable, Share, SongInfo};
 
 use crate::app::{art_request, App, ArtJob, ArtSrc, DragRows, Region, Act};
 use crate::library::Track;
@@ -26,7 +29,7 @@ use std::sync::mpsc::Sender;
 pub use fullscreen::FsRuntime;
 pub use tools::ToolsState;
 
-pub use icons::ICON_NAMES;
+pub use icons::{set_icon_pack, ICON_NAMES, ICON_PACKS};
 
 pub fn thumb(
     ui: &mut egui::Ui,
@@ -130,6 +133,7 @@ impl App {
         self.draw_drag_ghost(ctx);
         self.draw_confirm_delete(ctx);
         self.draw_resume(ctx);
+        self.draw_song_windows(ctx);
         self.draw_toast(ctx);
         if self.edit_mode {
             self.draw_edit(ctx);

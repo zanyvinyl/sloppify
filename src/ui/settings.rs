@@ -149,7 +149,6 @@ impl App {
     }
 
     fn settings_playback(&mut self, ui: &mut egui::Ui) {
-        let muted = c(self.ui.muted);
         self.section("playback").show(ui, |ui| {
             if ui.checkbox(&mut self.settings.gapless, "gapless playback").changed() {
                 self.settings_dirty = true;
@@ -510,7 +509,6 @@ ui.add_space(6.0);
     }
 
     fn settings_lyrics_discord(&mut self, ui: &mut egui::Ui) {
-        let muted = c(self.ui.muted);
         self.section("lyrics").show(ui, |ui| {
             if ui
                 .checkbox(&mut self.settings.fetch_lyrics_online, "fetch lyrics online")
@@ -581,7 +579,6 @@ ui.add_space(6.0);
     }
 
     fn settings_profiles(&mut self, ui: &mut egui::Ui) {
-        let muted = c(self.ui.muted);
         self.section("appearance profiles").show(ui, |ui| {
             let saved = self.profiles.iter().find(|p| p.name == self.ui.name).cloned();
             let unsaved = saved.as_ref().map(|s| *s != self.ui).unwrap_or(true);

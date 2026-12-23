@@ -110,6 +110,14 @@ pub fn apply(ctx: &egui::Context, p: &UiProfile, dynamic: Option<[u8; 3]>) {
         }
         _ => {}
     }
+    let solid = p.button_opacity.clamp(0.0, 1.0);
+    if solid < 1.0 {
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.weak_bg_fill = w.weak_bg_fill.gamma_multiply(solid);
+            w.bg_stroke.color = w.bg_stroke.color.gamma_multiply(solid);
+        }
+    }
+    crate::ui::set_icon_pack(&p.icon_pack);
     if !p.button_image.is_empty() {
         v.widgets.inactive.weak_bg_fill = BTN_IDLE;
         v.widgets.hovered.weak_bg_fill = BTN_HOVER;

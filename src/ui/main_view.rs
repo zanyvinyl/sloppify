@@ -593,6 +593,16 @@ impl App {
                         acts.push(Act::EditMeta(targets.clone()));
                         ui.close_menu();
                     }
+                    if let Some(t) = lib.get(li).filter(|_| !many) {
+                        if ui.button("more info").clicked() {
+                            acts.push(Act::Info(t.path.clone()));
+                            ui.close_menu();
+                        }
+                        if super::shareable(t) && ui.button("share").clicked() {
+                            acts.push(Act::Share(t.path.clone()));
+                            ui.close_menu();
+                        }
+                    }
                     if !many && ui.button("match on last.fm...").clicked() {
                         acts.push(Act::OpenMatch(li));
                         ui.close_menu();

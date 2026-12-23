@@ -16,6 +16,13 @@ pub fn cache_dir() -> PathBuf {
     d
 }
 
+/// How often one song has been listened to, and when it last was (unix seconds).
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct PlayStat {
+    pub count: u32,
+    pub last: u64,
+}
+
 pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     let path = dir().join(name);
     let Ok(s) = std::fs::read_to_string(&path) else { return T::default() };
@@ -421,6 +428,10 @@ pub struct UiProfile {
     pub panel_opacity: f32,
     pub icon_scale: f32,
     pub icon_inactive_alpha: f32,
+    /// how the built-in icons are drawn: "" (default), thin, bold or outline
+    pub icon_pack: String,
+    /// how solid button backgrounds are
+    pub button_opacity: f32,
     pub icons: BTreeMap<String, String>,
     pub stickers: Vec<Sticker>,
     pub anim: AnimCfg,
@@ -579,6 +590,8 @@ impl Default for UiProfile {
             panel_opacity: 1.0,
             icon_scale: 1.0,
             icon_inactive_alpha: 0.4,
+            icon_pack: String::new(),
+            button_opacity: 1.0,
             icons: BTreeMap::new(),
             stickers: vec![],
             anim: AnimCfg::default(),

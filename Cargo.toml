@@ -1,6 +1,6 @@
 [package]
 name = "sloppify"
-version = "0.4.2"
+version = "0.6.0"
 edition = "2021"
 
 [dependencies]
@@ -33,3 +33,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# local copy with a fix for slow play / pause updates on Linux
+[patch.crates-io]
+souvlaki = { path = "vendor/souvlaki" }
