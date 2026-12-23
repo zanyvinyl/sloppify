@@ -26,7 +26,9 @@ impl App {
 
     pub fn glow_color(&self, g: &Glow) -> Color32 {
         if g.from_cover {
-            Color32::from_rgb(self.glow_cur[0] as u8, self.glow_cur[1] as u8, self.glow_cur[2] as u8)
+            // brightened: the plain average of a cover is often dull or nearly black
+            let [r, gr, b] = crate::gfx::vibrant([self.glow_cur[0] as u8, self.glow_cur[1] as u8, self.glow_cur[2] as u8]);
+            Color32::from_rgb(r, gr, b)
         } else {
             Color32::from_rgb(g.color[0], g.color[1], g.color[2])
         }
@@ -39,25 +41,32 @@ impl App {
 
     /// Soft glow behind a rectangle (or a disc when `rounding` is half the size).
     pub fn glow_rect(&self, painter: &Painter, rect: Rect, rounding: f32, g: &Glow) {
-        let col = self.glow_color(g).linear_multiply(g.strength.clamp(0.0, 1.0));
-        let shadow = Shadow { offset: Vec2::ZERO, blur: g.radius.max(1.0), spread: g.radius * 0.3, color: col };
-        painter.add(shadow.as_shape(rect, rounding));
+        let base = self.glow_color(g);
+        let strength = g.strength.clamp(0.0, 1.0);
+        // a tight bright core inside two wide faint layers, so the light falls off without a visible edge
+        for (reach, alpha) in [(2.0, 0.12), (1.1, 0.22), (0.45, 0.4)] {
+            let shadow = Shadow { offset: Vec2::ZERO, blur: (g.radius * reach).max(1.0), spread: 0.0, color: base.gamma_multiply(alpha * strength) };
+            painter.add(shadow.as_shape(rect, rounding));
+        }
     }
 
     /// Glow around a line of text that is about to be drawn at `pos`.
     pub fn glow_text(&self, painter: &Painter, galley: &std::sync::Arc<egui::Galley>, pos: Pos2, g: &Glow) {
         let base = self.glow_color(g);
-        // many faint copies on rings of growing size blur into a smooth halo
-        let reach = (g.radius * 0.5).clamp(2.0, 10.0);
-        let rings: [(f32, u32); 4] = [(0.3, 8), (0.6, 14), (0.85, 20), (1.0, 26)];
-        let a = ((g.strength.clamp(0.0, 1.0)) * 34.0).max(6.0) as u8;
-        let col = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
-        for (f, n) in rings {
-            for i in 0..n {
-                let ang = i as f32 / n as f32 * std::f32::consts::TAU;
-                let off = Vec2::new(ang.cos(), ang.sin()) * reach * f;
-                painter.galley_with_override_text_color(pos + off, galley.clone(), col);
-            }
+        let strength = g.strength.clamp(0.0, 1.0);
+        let reach = (g.radius * 0.35).clamp(2.0, 12.0);
+        // a wide faint light behind the whole line
+        let area = Rect::from_min_size(pos, galley.size()).shrink2(Vec2::new(4.0, galley.size().y * 0.25));
+        let shadow = Shadow { offset: Vec2::ZERO, blur: (g.radius * 1.2).max(4.0), spread: 0.0, color: base.gamma_multiply(0.16 * strength) };
+        painter.add(shadow.as_shape(area, area.height() / 2.0));
+        // then faint copies spread evenly over a disc (a spiral), denser and stronger near the letters
+        const N: u32 = 56;
+        for i in 0..N {
+            let d = ((i as f32 + 0.5) / N as f32).sqrt();
+            let ang = i as f32 * 2.399963;
+            let off = Vec2::new(ang.cos(), ang.sin()) * reach * d;
+            let col = base.gamma_multiply(0.075 * strength * (1.0 - 0.75 * d));
+            painter.galley_with_override_text_color(pos + off, galley.clone(), col);
         }
     }
 

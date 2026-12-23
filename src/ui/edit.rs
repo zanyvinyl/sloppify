@@ -84,11 +84,125 @@ pub(super) fn color_row(ui: &mut egui::Ui, id: &str, label: &str, col: &mut [u8;
         return; // the cover decides, nothing to pick
     }
     if open.as_deref() == Some(id) {
-        let mut c32 = Color32::from_rgb(col[0], col[1], col[2]);
-        if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
-            *col = [c32.r(), c32.g(), c32.b()];
+        picker(ui, id, col);
+    }
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let f = |n: f32| {
+        let k = (n + h * 6.0) % 6.0;
+        ((v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u8
+    };
+    [f(5.0), f(3.0), f(1.0)]
+}
+
+fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
+    let [r, g, b] = c.map(|x| x as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let h = if d <= 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, if max <= 0.0 { 0.0 } else { d / max }, max)
+}
+
+/// A colour picker that lives entirely inside the window it is in (no popups).
+fn picker(ui: &mut egui::Ui, id: &str, col: &mut [u8; 3]) {
+    let key = Id::new(("picker", id));
+    // hue and saturation are remembered, since black and grey do not have them
+    let saved: Option<([u8; 3], f32, f32, f32)> = ui.data(|d| d.get_temp(key));
+    let (mut h, mut s, mut v) = match saved {
+        Some((rgb, h, s, v)) if rgb == *col => (h, s, v),
+        _ => rgb_to_hsv(*col),
+    };
+    let w = 220.0;
+    let mut changed = false;
+    let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+
+    let (sv, resp) = ui.allocate_exact_size(vec2(w, 140.0), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        s = ((p.x - sv.left()) / sv.width()).clamp(0.0, 1.0);
+        v = 1.0 - ((p.y - sv.top()) / sv.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    const N: u32 = 16;
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=N {
+        for x in 0..=N {
+            let (fx, fy) = (x as f32 / N as f32, y as f32 / N as f32);
+            mesh.colored_vertex(pos2(sv.left() + fx * sv.width(), sv.top() + fy * sv.height()), rgb(hsv_to_rgb(h, fx, 1.0 - fy)));
         }
     }
+    for y in 0..N {
+        for x in 0..N {
+            let i = y * (N + 1) + x;
+            mesh.add_triangle(i, i + 1, i + N + 1);
+            mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+
+    ui.add_space(4.0);
+    let (bar, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        h = ((p.x - bar.left()) / bar.width()).clamp(0.0, 0.999);
+        changed = true;
+    }
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=36u32 {
+        let f = i as f32 / 36.0;
+        let c = rgb(hsv_to_rgb(f.min(0.999), 1.0, 1.0));
+        let x = bar.left() + f * bar.width();
+        mesh.colored_vertex(pos2(x, bar.top()), c);
+        mesh.colored_vertex(pos2(x, bar.bottom()), c);
+    }
+    for i in 0..36u32 {
+        let a = i * 2;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+
+    if changed {
+        *col = hsv_to_rgb(h, s, v);
+    }
+    let dot = pos2(sv.left() + s * sv.width(), sv.top() + (1.0 - v) * sv.height());
+    ui.painter().circle_stroke(dot, 6.0, egui::Stroke::new(3.0_f32, Color32::BLACK));
+    ui.painter().circle_stroke(dot, 6.0, egui::Stroke::new(1.5_f32, Color32::WHITE));
+    let hx = bar.left() + h * bar.width();
+    ui.painter().rect_stroke(
+        Rect::from_center_size(pos2(hx, bar.center().y), vec2(6.0, 20.0)),
+        2.0,
+        egui::Stroke::new(2.0_f32, Color32::WHITE),
+    );
+
+    // hex code
+    let hex_key = key.with("hex");
+    let now = format!("#{:02x}{:02x}{:02x}", col[0], col[1], col[2]);
+    let mut text: String = ui.data(|d| d.get_temp(hex_key)).unwrap_or_else(|| now.clone());
+    let field = ui.add(egui::TextEdit::singleline(&mut text).id(hex_key).desired_width(80.0));
+    if field.changed() {
+        let t = text.trim().trim_start_matches('#');
+        if t.len() == 6 && t.is_ascii() {
+            if let Ok(n) = u32::from_str_radix(t, 16) {
+                *col = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+                (h, s, v) = rgb_to_hsv(*col);
+            }
+        }
+    }
+    if !field.has_focus() {
+        text = format!("#{:02x}{:02x}{:02x}", col[0], col[1], col[2]);
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(hex_key, text);
+        d.insert_temp(key, (*col, h, s, v));
+    });
 }
 
 impl App {
@@ -187,6 +301,15 @@ impl App {
         self.sticker_base(s, screen) + vec2(s.off_x, s.off_y)
     }
 
+    /// the elements of the screen that is showing: the fullscreen player has its own
+    fn stickers(&self) -> &[Sticker] {
+        if self.fs_open { &self.ui.fs.stickers } else { &self.ui.stickers }
+    }
+
+    fn stickers_mut(&mut self) -> &mut Vec<Sticker> {
+        if self.fs_open { &mut self.ui.fs.stickers } else { &mut self.ui.stickers }
+    }
+
     pub fn draw_stickers(&mut self, ctx: &egui::Context, front: bool) {
         let screen = ctx.screen_rect();
         if front {
@@ -209,7 +332,7 @@ impl App {
         let t = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let fscale = (screen.width() / 1280.0).clamp(0.5, 2.0);
-        let stickers: Vec<Sticker> = self.ui.stickers.iter().filter(|s| s.front == front).cloned().collect();
+        let stickers: Vec<Sticker> = self.stickers().iter().filter(|s| s.front == front).cloned().collect();
         let playing = !self.paused && self.queue.current.is_some();
         let mut dancing = false;
         let stickers: Vec<Sticker> = stickers.into_iter().map(|s| self.eff_sticker(s)).collect();
@@ -344,6 +467,31 @@ impl App {
         }
     }
 
+    fn add_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("add +", |ui| {
+            if ui.button("image or gif...").clicked() {
+                self.pick_then(Kind::Image, |a, p| {
+                    let id = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(1);
+                    a.stickers_mut().push(Sticker { id, path: p, ..Default::default() });
+                    a.sel_sticker = Some(id);
+                    a.edit_target = Region::Stickers;
+                });
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.label(RichText::new("audio reactive").small());
+            for (kind, label) in super::widgets::WIDGET_KINDS {
+                if ui.button(label).clicked() {
+                    self.add_widget(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
     pub fn add_widget(&mut self, kind: &str) {
         let mut s = super::widgets::widget_defaults(kind);
         s.id = std::time::SystemTime::now()
@@ -351,7 +499,7 @@ impl App {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1);
         let id = s.id;
-        self.ui.stickers.push(s);
+        self.stickers_mut().push(s);
         self.sel_sticker = Some(id);
         self.edit_target = Region::Stickers;
     }
@@ -388,7 +536,7 @@ impl App {
 
     fn snap_pivot(&mut self, id: u64, mut pv: Pos2) -> Pos2 {
         let Some(size) = self.sticker_sizes.get(&id).copied() else { return pv };
-        let origin = self.ui.stickers.iter().find(|s| s.id == id).map(|s| s.origin).unwrap_or(0);
+        let origin = self.stickers().iter().find(|s| s.id == id).map(|s| s.origin).unwrap_or(0);
         let pvy = match origin {
             0 => 1.0,
             1 => 0.5,
@@ -398,7 +546,25 @@ impl App {
         let tol = 14.0;
         let top = pv.y - pvy * size.y;
         let bottom = top + size.y;
-        for y in ys {
+        // middles: of the screen, of the panel under the element and of other elements
+        let mid = pos2(pv.x, top + size.y / 2.0);
+        let mut centers = vec![self.ctx.screen_rect().center()];
+        centers.extend(self.regions.iter().filter(|(_, r)| r.contains(mid)).map(|(_, r)| r.center()));
+        centers.extend(self.sticker_rects.iter().filter(|(i, _)| *i != id).map(|(_, r)| r.center()));
+        let nearest = |from: f32, all: &mut dyn Iterator<Item = f32>| {
+            all.filter(|v| (v - from).abs() < tol).min_by(|a, b| (a - from).abs().total_cmp(&(b - from).abs()))
+        };
+        let cx = nearest(mid.x, &mut centers.iter().map(|c| c.x));
+        let cy = nearest(mid.y, &mut centers.iter().map(|c| c.y));
+        if let Some(y) = cy {
+            pv.y += y - mid.y;
+            self.snap_guides.push((false, y));
+        }
+        if let Some(x) = cx {
+            pv.x = x;
+            self.snap_guides.push((true, x));
+        }
+        for y in ys.into_iter().filter(|_| cy.is_none()) {
             if (bottom - y).abs() < tol {
                 pv.y += y - bottom;
                 self.snap_guides.push((false, y));
@@ -410,7 +576,7 @@ impl App {
             }
         }
         let (l, r) = (pv.x - size.x / 2.0, pv.x + size.x / 2.0);
-        for x in xs {
+        for x in xs.into_iter().filter(|_| cx.is_none()) {
             if (pv.x - x).abs() < tol {
                 pv.x = x;
                 self.snap_guides.push((true, x));
@@ -430,7 +596,7 @@ impl App {
 
     fn set_anchor(&mut self, id: u64, pivot: Pos2, anchor: &str, screen: Rect) {
         let r = self.anchor_rect(anchor, screen);
-        if let Some(s) = self.ui.stickers.iter_mut().find(|s| s.id == id) {
+        if let Some(s) = self.stickers_mut().iter_mut().find(|s| s.id == id) {
             s.anchor = anchor.to_string();
             s.x = (pivot.x - r.left()) / r.width().max(1.0);
             s.y = (pivot.y - r.top()) / r.height().max(1.0);
@@ -459,7 +625,7 @@ impl App {
 
         let sel_rect = self.selected_rect();
         let overlay = egui::Area::new(Id::new("edit_overlay"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(pos2(0.0, 0.0))
             .show(ctx, |ui| {
                 if let Some(hole) = sel_rect {
@@ -494,7 +660,7 @@ impl App {
             }
         }
 
-        let hl = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("edit_hl")));
+        let hl = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("edit_hl")));
         if let Some(id) = hit_sticker {
             if let Some((_, r)) = self.sticker_rects.iter().find(|(i, _)| *i == id) {
                 hl.rect_stroke(*r, 2.0, egui::Stroke::new(2.0_f32, accent));
@@ -519,7 +685,7 @@ impl App {
                 self.drag_sticker = Some(id);
                 self.sel_sticker = Some(id);
                 self.edit_target = Region::Stickers;
-                if let (Some(p), Some(s)) = (pointer, self.ui.stickers.iter().find(|s| s.id == id).cloned()) {
+                if let (Some(p), Some(s)) = (pointer, self.stickers().iter().find(|s| s.id == id).cloned()) {
                     let pv = self.sticker_base(&s, screen);
                     self.drag_off = pv - p;
                     self.drag_pivot = pv;
@@ -531,8 +697,9 @@ impl App {
                 if let Some(p) = pointer {
                     let mut pv = p + self.drag_off;
                     self.snap_guides.clear();
-                    let snap = self.ui.stickers.iter().find(|s| s.id == id).map(|s| s.snap).unwrap_or(false);
-                    if snap {
+                    let snap = self.stickers().iter().find(|s| s.id == id).map(|s| s.snap).unwrap_or(false);
+                    // holding shift places freely
+                    if snap && !ctx.input(|i| i.modifiers.shift) {
                         pv = self.snap_pivot(id, pv);
                     }
                     self.drag_pivot = pv;
@@ -555,10 +722,11 @@ impl App {
         }
 
         let fs_mode = self.fs_open;
-        egui::Window::new("customize")
+        // the editor windows stay above the click catcher, and below dropdown lists (which are Foreground)
+        let customize = egui::Window::new("customize")
             .title_bar(false)
             .resizable(false)
-            .order(Order::Tooltip)
+            .order(Order::Middle)
             .anchor(Align2::CENTER_TOP, [0.0, 54.0])
             .show(ctx, |ui| {
                 if fs_mode {
@@ -580,6 +748,11 @@ impl App {
                             }
                         }
                         ui.separator();
+                        self.add_menu(ui);
+                        if ui.selectable_label(self.edit_target == Region::Stickers, "elements").clicked() {
+                            self.edit_target = Region::Stickers;
+                        }
+                        ui.separator();
                         if ui.button("save profile").clicked() {
                             self.save_profile();
                         }
@@ -597,28 +770,7 @@ impl App {
                     ui.label(RichText::new("edit mode").strong().color(accent));
                     ui.label("click anything to change it");
                     ui.separator();
-                    ui.menu_button("add +", |ui| {
-                        if ui.button("image or gif...").clicked() {
-                            self.pick_then(Kind::Image, |a, p| {
-                                let id = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_nanos() as u64)
-                                    .unwrap_or(1);
-                                a.ui.stickers.push(Sticker { id, path: p, ..Default::default() });
-                                a.sel_sticker = Some(id);
-                                a.edit_target = Region::Stickers;
-                            });
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("audio reactive").small());
-                        for (kind, label) in super::widgets::WIDGET_KINDS {
-                            if ui.button(label).clicked() {
-                                self.add_widget(kind);
-                                ui.close_menu();
-                            }
-                        }
-                    });
+                    self.add_menu(ui);
                     ui.separator();
                     if ui.button("global style").clicked() {
                         self.edit_target = Region::Global;
@@ -640,17 +792,24 @@ impl App {
                 });
             });
 
+        if let Some(w) = customize {
+            ctx.move_to_top(w.response.layer_id);
+        }
+
         let before = self.ui.clone();
         let mut open = true;
-        egui::Window::new(format!("edit: {}", label_of(&self.edit_target)))
+        let inspector = egui::Window::new(format!("edit: {}", label_of(&self.edit_target)))
             .id(Id::new("inspector"))
             .open(&mut open)
-            .order(Order::Tooltip)
+            .order(Order::Middle)
             .default_width(320.0)
             .anchor(Align2::RIGHT_TOP, [-12.0, 110.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(screen.height() - 200.0).show(ui, |ui| self.inspector(ui));
             });
+        if let Some(w) = inspector {
+            ctx.move_to_top(w.response.layer_id);
+        }
         if !open {
             self.edit_target = Region::Global;
             self.open_picker = None;
@@ -844,6 +1003,7 @@ impl App {
                 ui.checkbox(&mut p.show_sidebar, "show sidebar");
                 ui.checkbox(&mut p.sidebar_right, "on the right");
                 ui.checkbox(&mut p.show_playlists_in_sidebar, "show playlists");
+                ui.checkbox(&mut p.hide_playlist_names, "playlist names only on hover");
                 ui.add(egui::Slider::new(&mut p.sidebar_width, 150.0..=400.0).text("width"));
                 ui.add(egui::Slider::new(&mut p.sidebar_cover, 16.0..=64.0).text("playlist image size"));
                 ui.horizontal(|ui| {
@@ -876,7 +1036,7 @@ impl App {
             Region::RightPanel => {
                 let p = &mut self.ui;
                 ui.checkbox(&mut p.show_right_panel, "open by default");
-                ui.add(egui::Slider::new(&mut p.right_panel_width, 220.0..=560.0).text("width"));
+                ui.add(egui::Slider::new(&mut p.right_panel_width, 140.0..=560.0).text("width"));
                 ui.add(egui::Slider::new(&mut p.queue_cover, 20.0..=90.0).text("queue cover size"));
                 ui.checkbox(&mut p.split_panels, "separate panels");
             }
@@ -892,7 +1052,7 @@ impl App {
                     1 => &mut p.lyrics_width,
                     _ => &mut p.info_width,
                 };
-                ui.add(egui::Slider::new(w, 220.0..=560.0).text("width"));
+                ui.add(egui::Slider::new(w, 140.0..=560.0).text("width"));
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut p.panel_sides[i], false, "right side");
                     ui.radio_value(&mut p.panel_sides[i], true, "left side");
@@ -906,6 +1066,7 @@ impl App {
                 let open = &mut self.open_picker;
                 let p = &mut self.ui;
                 color_row(ui, "main_bg", "background", &mut p.background, open, Follow::Key(&mut p.cover_colors, "background"));
+                ui.checkbox(&mut p.playlist_fade_full, "playlist color fades across the whole window top");
                 ui.checkbox(&mut p.view_fade, "fade between tabs");
                 if p.view_fade {
                     ui.add(egui::Slider::new(&mut p.view_fade_ms, 60.0..=600.0).text("fade length (ms)"));
@@ -953,9 +1114,9 @@ impl App {
 
     fn sticker_inspector(&mut self, ui: &mut egui::Ui) {
         let muted = c(self.ui.muted);
-        ui.label(RichText::new("use the \"add\" menu at the top for images, gifs and audio-reactive elements. drag an element to move it: it attaches to the panel it is dropped on and snaps to divider lines.").small().color(muted));
+        ui.label(RichText::new("use the \"add\" menu at the top for images, gifs and audio-reactive elements. drag an element to move it: it attaches to the panel it is dropped on and snaps to centers and dividers (hold shift to place freely).").small().color(muted));
         let mut delete = None;
-        for s in &self.ui.stickers {
+        for s in self.stickers().to_vec() {
             let name = if s.kind == "image" {
                 std::path::Path::new(&s.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
             } else {
@@ -970,11 +1131,13 @@ impl App {
         let mut reanchor: Option<(u64, String)> = None;
         if let Some(id) = self.sel_sticker {
             let open = &mut self.open_picker;
-            if let Some(s) = self.ui.stickers.iter_mut().find(|s| s.id == id) {
+            let list = if self.fs_open { &mut self.ui.fs.stickers } else { &mut self.ui.stickers };
+            if let Some(s) = list.iter_mut().find(|s| s.id == id) {
                 ui.separator();
                 ui.label(RichText::new(format!("attached to: {}", s.anchor.replace('_', " "))).small().color(muted));
                 ui.horizontal_wrapped(|ui| {
-                    for a in ["window", "top_bar", "sidebar", "main", "right_panel", "queue_panel", "lyrics_panel", "info_panel", "player_bar"] {
+                    let anchors: &[&str] = if self.fs_open { &["window", "player_bar"] } else { &["window", "top_bar", "sidebar", "main", "right_panel", "queue_panel", "lyrics_panel", "info_panel", "player_bar"] };
+                    for &a in anchors {
                         if ui.small_button(a.replace('_', " ")).clicked() {
                             reanchor = Some((id, a.to_string()));
                         }
@@ -1052,7 +1215,7 @@ impl App {
                 ui.add(egui::Slider::new(&mut s.opacity, 0.0..=1.0).text("opacity"));
                 glow_editor(ui, &format!("el{id}"), "glow", &mut s.glow, open);
                 ui.checkbox(&mut s.front, "in front");
-                ui.checkbox(&mut s.snap, "snap to dividers");
+                ui.checkbox(&mut s.snap, "snap to centers and dividers (shift: off)");
                 ui.horizontal(|ui| {
                     ui.label("pivot");
                     ui.radio_value(&mut s.origin, 0, "bottom");
@@ -1085,13 +1248,13 @@ impl App {
             }
         }
         if let Some((id, a)) = reanchor {
-            if let Some(s) = self.ui.stickers.iter().find(|s| s.id == id).cloned() {
+            if let Some(s) = self.stickers().iter().find(|s| s.id == id).cloned() {
                 let pv = self.sticker_pivot(&s, screen);
                 self.set_anchor(id, pv, &a, screen);
             }
         }
         if let Some(id) = delete {
-            self.ui.stickers.retain(|s| s.id != id);
+            self.stickers_mut().retain(|s| s.id != id);
             self.sel_sticker = None;
         }
     }

@@ -108,11 +108,12 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
     }
     if let Some(g) = group {
         let col: Color32 = super::group_color(q.flags, &q.queue.groups, g);
-        ui.painter().rect_filled(
-            Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 3.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 3.0)),
-            1.5,
-            col,
-        );
+        let same = |k: usize| list.get(k).map(|t| q.queue.group_id(&t.path) == Some(g)).unwrap_or(false);
+        let half = ui.spacing().item_spacing.y / 2.0 + 0.5;
+        let top = if i > 0 && same(i - 1) { rect.top() - half } else { rect.top() + 3.0 };
+        let bottom = if same(i + 1) { rect.bottom() + half } else { rect.bottom() - 3.0 };
+        let round = if i > 0 && same(i - 1) || same(i + 1) { 0.0 } else { 1.5 };
+        ui.painter().rect_filled(Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.left() + 3.0, bottom)), round, col);
     }
     let inner = Rect::from_min_max(rect.min + vec2(6.0, 4.0), rect.max - vec2(4.0, 4.0));
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(Align::Center)));
@@ -212,23 +213,21 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
 
 /// A box that accepts songs dragged from the song list (and queue rows) and puts them at `at`.
 fn queue_drop_zone(ui: &mut egui::Ui, accent: Color32, muted: Color32, out: &mut QOut, at: usize) -> Rect {
-    let width = (ui.available_width() - 16.0).max(60.0);
+    let width = (ui.available_width() - 2.0).max(60.0);
     // the text wraps inside the box, so wide fonts can never push it out of the frame
-    let galley = ui.painter().layout(
-        "drag songs here to queue them".to_string(),
-        FontId::proportional(12.0),
-        muted,
-        width - 16.0,
-    );
+    let mut job = egui::text::LayoutJob::simple("drag songs here to queue them".to_string(), FontId::proportional(12.0), muted, width - 16.0);
+    job.halign = Align::Center;
+    let galley = ui.fonts(|f| f.layout_job(job));
     let height = (galley.size().y + 16.0).max(34.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let over = resp.dnd_hover_payload::<QDrag>().is_some() || resp.dnd_hover_payload::<DragRows>().is_some();
     ui.painter().rect_stroke(
-        rect,
+        rect.shrink(1.0),
         6.0,
         egui::Stroke::new(1.0_f32, if over { accent } else { muted.gamma_multiply(0.5) }),
     );
-    let pos = rect.center() - galley.size() / 2.0;
+    // centred on the drawn letters themselves: fonts differ a lot in the room they leave around them
+    let pos = rect.center() - galley.mesh_bounds.center().to_vec2();
     ui.painter().with_clip_rect(rect.shrink(2.0)).galley(pos, galley, muted);
     // only ask for a payload of the type that is really being dragged:
     // egui discards a payload of another type when it is asked for
@@ -253,27 +252,44 @@ pub(super) fn word_line(ui: &mut egui::Ui, line: &Line, pos: f32, size: f32, hi:
     let width = ui.available_width();
     let font = FontId::proportional(size);
     let lh = ui.fonts(|f| f.row_height(&font));
-    let mut places: Vec<(f32, f32, f32)> = Vec::new();
+    let mut places: Vec<(f32, f32)> = Vec::new();
     let (mut x, mut y) = (0.0f32, 0.0f32);
-    for w in &line.words {
-        let gw = ui.fonts(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE).size().x);
-        if x > 0.0 && x + gw > width {
+    let widths: Vec<f32> = line.words.iter().map(|w| ui.fonts(|f| f.layout_no_wrap(w.text.clone(), font.clone(), Color32::WHITE).size().x)).collect();
+    let space = ui.fonts(|f| f.glyph_width(&font, ' '));
+    let mut word_start = true;
+    for (i, (w, &gw)) in line.words.iter().zip(&widths).enumerate() {
+        // the parts of one word have no space between them: the whole word moves to the next row together
+        let mut need = gw;
+        if word_start {
+            let mut k = i;
+            while k + 1 < widths.len() && !line.words[k].text.ends_with(char::is_whitespace) {
+                k += 1;
+                need += widths[k];
+            }
+            if line.words[k].text.ends_with(char::is_whitespace) {
+                need -= space;
+            }
+        }
+        // inside a word, only break when the word alone is wider than a whole row
+        let fits_later = word_start || x + gw - if w.text.ends_with(char::is_whitespace) { space } else { 0.0 } > width;
+        if x > 0.0 && x + need > width && fits_later {
             x = 0.0;
             y += lh * 1.2;
         }
-        places.push((x, y, gw));
+        places.push((x, y));
         x += gw;
+        word_start = w.text.ends_with(char::is_whitespace);
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(width, y + lh + 6.0), Sense::click());
     let painter = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 8.0)));
-    for (w, (px, py, gw)) in line.words.iter().zip(places) {
+    for (w, (px, py)) in line.words.iter().zip(places) {
         let prog = ((pos - w.t) / (w.end - w.t).max(0.05)).clamp(0.0, 1.0);
         let done = pos >= w.end;
         let active = pos >= w.t && !done;
         let lift = if active {
-            3.5 * smooth(prog / 0.3)
+            3.5 * smooth(prog / 0.45)
         } else if done {
-            3.5 * (1.0 - smooth((pos - w.end) / 0.4))
+            3.5 * (1.0 - smooth((pos - w.end) / 0.6))
         } else {
             0.0
         };
@@ -286,15 +302,86 @@ pub(super) fn word_line(ui: &mut egui::Ui, line: &Line, pos: f32, size: f32, hi:
         if done {
             painter.galley(origin, lit, hi);
         } else if active {
-            let clip = Rect::from_min_max(
-                egui::pos2(origin.x - 1.0, origin.y - 8.0),
-                egui::pos2(origin.x + bw * prog + 1.0, origin.y + lh + 8.0),
-            );
-            painter.with_clip_rect(clip).galley(origin, lit, hi);
+            // a soft leading edge: a faint copy reaching a little further than the solid one
+            for (extra, a) in [(7.0, 0.35), (0.0, 1.0)] {
+                let right = origin.x - 1.0 + (bw + 2.0) * prog + extra * (prog * (1.0 - prog) * 4.0);
+                let clip = Rect::from_min_max(egui::pos2(origin.x - 1.0, origin.y - 8.0), egui::pos2(right, origin.y + lh + 8.0));
+                painter.with_clip_rect(clip).galley_with_override_text_color(origin, lit.clone(), hi.gamma_multiply(a));
+            }
         }
-        let _ = gw;
     }
     resp
+}
+
+/// One line of synced lyrics. `on` runs from 0 (waiting) to 1 (being sung) and only drives the colour:
+/// the size stays the same, so nothing re-wraps or moves while a line changes.
+pub(super) fn lyric_line(ui: &mut egui::Ui, line: &Line, pos: f32, size: f32, on: f32, hi: Color32, idle: Color32, muted: Color32) -> egui::Response {
+    let on = smooth(on);
+    let blend = |a: Color32, b: Color32| {
+        let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * on).round() as u8;
+        Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+    };
+    if line.words.is_empty() {
+        let text = if line.text.is_empty() { "♪".to_string() } else { line.text.clone() };
+        let width = ui.available_width();
+        let galley = ui.fonts(|f| f.layout(text, FontId::proportional(size), Color32::PLACEHOLDER, width));
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::click());
+        ui.painter().galley(rect.min, galley, blend(idle, hi));
+        return resp;
+    }
+    let unsung = blend(idle, muted);
+    // once the line is over, the lit words fade back together with the rest
+    word_line(ui, line, pos, size, blend(unsung, hi), unsung)
+}
+
+/// Where a lyrics list is, how fast it moves and where it is going.
+#[derive(Clone, Copy)]
+struct Glide {
+    at: f32,
+    speed: f32,
+    target: f32,
+    on: bool,
+}
+
+impl Default for Glide {
+    fn default() -> Self {
+        Glide { at: 0.0, speed: 0.0, target: 0.0, on: true }
+    }
+}
+
+/// Glides a lyrics list to the line being sung. Returns the offset to force, while gliding.
+pub(super) fn glide(ui: &egui::Ui, id: egui::Id, line_changed: bool) -> Option<f32> {
+    let mut g: Glide = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    g.on |= line_changed;
+    // the wheel takes over
+    if ui.rect_contains_pointer(ui.available_rect_before_wrap()) && ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
+        g.on = false;
+        g.speed = 0.0;
+    }
+    if g.on {
+        const STIFF: f32 = 9.0;
+        let dt = ui.input(|i| i.stable_dt).min(1.0 / 30.0);
+        g.speed += (STIFF * STIFF * (g.target - g.at) - 2.0 * STIFF * g.speed) * dt;
+        g.at += g.speed * dt;
+        if (g.target - g.at).abs() < 0.5 && g.speed.abs() < 4.0 && !line_changed {
+            g.at = g.target;
+            g.speed = 0.0;
+            g.on = false;
+        }
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(id, g));
+    g.on.then_some(g.at)
+}
+
+/// Remembers where the list is and where it should go next.
+pub(super) fn glide_store(ui: &egui::Ui, id: egui::Id, offset: f32, max: f32, target: Option<f32>) {
+    let mut g: Glide = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    if !g.on {
+        g.at = offset;
+    }
+    g.target = target.unwrap_or(g.target).clamp(0.0, max.max(0.0));
+    ui.data_mut(|d| d.insert_temp(id, g));
 }
 
 impl App {
@@ -380,7 +467,7 @@ impl App {
         let panel = if self.force_panel_width {
             panel.exact_width(w)
         } else {
-            panel.resizable(true).default_width(w).width_range(200.0..=700.0)
+            panel.resizable(true).default_width(w).width_range(130.0..=700.0)
         };
         let out = panel.frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -567,7 +654,7 @@ impl App {
         let panel = if self.force_panel_width {
             panel.exact_width(w)
         } else {
-            panel.resizable(true).default_width(w).width_range(200.0..=700.0)
+            panel.resizable(true).default_width(w).width_range(130.0..=700.0)
         };
         let muted = c(self.ui.muted);
         let out = panel.frame(frame).show(ctx, |ui| {
@@ -633,19 +720,26 @@ impl App {
         let screen = ctx.screen_rect();
         let top = self.anchor_rects.get("top_bar").map(|r| r.bottom()).unwrap_or(screen.top());
         let bottom = self.anchor_rects.get("player_bar").map(|r| r.top()).unwrap_or(screen.bottom());
-        let strip = 150.0;
-        let mut zones: Vec<(Rect, String, DockTo)> = vec![
-            (Rect::from_min_max(egui::pos2(screen.left(), top), egui::pos2(screen.left() + strip, bottom)), "dock left".into(), DockTo::Left),
-            (Rect::from_min_max(egui::pos2(screen.right() - strip, top), egui::pos2(screen.right(), bottom)), "dock right".into(), DockTo::Right),
-        ];
+        let strip = 90.0;
+        // a side the panel already has a column on is not offered: dropping there would do nothing
+        let already = |left: bool| self.ui.split_panels && self.open_panels[i] && self.ui.panel_below[i] < 0 && self.ui.panel_sides[i] == left;
+        let mut zones: Vec<(Rect, String, DockTo)> = Vec::new();
+        if !already(true) {
+            zones.push((Rect::from_min_max(egui::pos2(screen.left(), top), egui::pos2(screen.left() + strip, bottom)), "dock left".into(), DockTo::Left));
+        }
+        if !already(false) {
+            zones.push((Rect::from_min_max(egui::pos2(screen.right() - strip, top), egui::pos2(screen.right(), bottom)), "dock right".into(), DockTo::Right));
+        }
+        // the "below" zones never overlap the side strips
+        let middle = Rect::from_min_max(egui::pos2(screen.left() + strip + 4.0, top), egui::pos2(screen.right() - strip - 4.0, bottom));
         let names = ["queue", "lyrics", "info"];
         let names_panels = ["queue_panel", "lyrics_panel", "info_panel"];
         if self.ui.split_panels {
             for t in 0..3 {
-                if t != i && self.open_panels[t] && !self.stack_would_loop(i, t) {
+                if t != i && self.open_panels[t] && self.ui.panel_below[i] != t as i8 && !self.stack_would_loop(i, t) {
                     if let Some(r) = self.anchor_rects.get(names_panels[t]) {
                         let lower = Rect::from_min_max(egui::pos2(r.left(), r.center().y), r.max);
-                        zones.push((lower, format!("place below {}", names[t]), DockTo::Below(t)));
+                        zones.push((lower.intersect(middle), format!("below {}", names[t]), DockTo::Below(t)));
                     }
                 }
             }
@@ -653,7 +747,7 @@ impl App {
             let cur = Self::tab_index(self.right_tab);
             if cur != i && self.right_open {
                 let lower = Rect::from_min_max(egui::pos2(r.left(), r.center().y), r.max);
-                zones.push((lower, format!("place below {}", names[cur]), DockTo::Below(cur)));
+                zones.push((lower.intersect(middle), format!("below {}", names[cur]), DockTo::Below(cur)));
             }
         }
         let accent = self.accent_c();
@@ -673,7 +767,11 @@ impl App {
             let hot = hovered_zone == Some(n);
             painter.rect_filled(*r, 6.0, accent.gamma_multiply(if hot { 0.35 } else { 0.12 }));
             painter.rect_stroke(*r, 6.0, egui::Stroke::new(if hot { 2.5_f32 } else { 1.0_f32 }, accent));
-            painter.text(r.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(14.0), Color32::WHITE);
+            // the label gets its own dark backing so it stays readable over the panel's text
+            let galley = painter.layout(label.clone(), FontId::proportional(14.0), Color32::WHITE, (r.width() - 16.0).max(20.0));
+            let at = r.center() - galley.size() / 2.0;
+            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(7.0, 4.0)), 6.0, Color32::from_black_alpha(215));
+            painter.galley(at, galley, Color32::WHITE);
             if hot && released {
                 chosen = Some(*kind);
             }
@@ -857,6 +955,7 @@ impl App {
         let text = c(self.ui.text);
         let accent = self.accent_c();
         let base = self.ui.font_size;
+        let (surface, rounding) = (c(self.ui.surface), self.ui.rounding);
         if self.queue.current.is_none() {
             ui.label(RichText::new("play something to see lyrics").color(muted));
             return;
@@ -874,7 +973,7 @@ impl App {
                     ui.label(RichText::new("looking for lyrics...").color(muted));
                 } else {
                     ui.label(RichText::new("no lyrics found").color(muted));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("try again online").clicked() {
                             refetch = true;
                         }
@@ -885,24 +984,27 @@ impl App {
                 }
             }
             Some(l) => {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}{}{}",
-                            l.source,
-                            if l.synced { " · synced" } else { "" },
-                            if l.word_synced { " by word" } else { "" }
-                        ))
-                        .small()
-                        .color(muted),
-                    );
-                    if ui.small_button("refetch").clicked() {
-                        refetch = true;
+                // a row of fixed height: a bare right-to-left layout would take the whole panel
+                super::centered_row(ui, |ui| ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let more = mini_button(ui, "more", muted, text, surface, rounding);
+                    let pid = ui.make_persistent_id("lyrics_more");
+                    if more.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(pid));
                     }
-                    if ui.small_button("load file").clicked() {
-                        import = true;
-                    }
-                });
+                    egui::popup::popup_below_widget(ui, pid, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        if ui.button("refetch lyrics").clicked() {
+                            refetch = true;
+                        }
+                        if ui.button("load a file...").clicked() {
+                            import = true;
+                        }
+                    });
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        let kind = if l.word_synced { " · by word" } else if l.synced { " · synced" } else { "" };
+                        ui.add(egui::Label::new(RichText::new(format!("{}{kind}", l.source)).small().color(muted)).truncate());
+                    });
+                }));
                 let cur = if l.synced {
                     l.lines.partition_point(|ln| ln.t <= pos).checked_sub(1)
                 } else {
@@ -911,36 +1013,38 @@ impl App {
                 if l.word_synced && playing {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                 }
-                egui::ScrollArea::vertical().id_salt("lyrics_scroll").show(ui, |ui| {
+                // narrow panels get smaller words
+                let base = base * (ui.available_width() / 290.0).clamp(0.65, 1.0);
+                let sid = ui.make_persistent_id("lyrics_glide");
+                let mut area = egui::ScrollArea::vertical().id_salt("lyrics_scroll").auto_shrink([false, false]);
+                if let Some(y) = glide(ui, sid, self.last_lyric != cur) {
+                    area = area.vertical_scroll_offset(y);
+                }
+                let mut target = None;
+                let out = area.show(ui, |ui| {
                     ui.add_space(8.0);
+                    let top = ui.min_rect().top();
+                    let view = ui.clip_rect().height();
                     for (i, line) in l.lines.iter().enumerate() {
                         if !l.synced {
                             ui.label(RichText::new(&line.text).size(base * 1.1));
                             continue;
                         }
                         let active = Some(i) == cur;
-                        let size = if active { base * 1.45 } else { base * 1.2 };
-                        let r = if active && !line.words.is_empty() {
-                            word_line(ui, line, pos, size, text, muted)
-                        } else {
-                            let mut rt = RichText::new(if line.text.is_empty() { "♪" } else { &line.text })
-                                .size(size)
-                                .color(if active { text } else { muted });
-                            if active {
-                                rt = rt.strong();
-                            }
-                            ui.add(egui::Label::new(rt).sense(Sense::click()))
-                        };
-                        if active && self.last_lyric != cur {
-                            r.scroll_to_me(Some(Align::Center));
+                        let on = ui.ctx().animate_bool_with_time(egui::Id::new(("lyric_on", i)), active, 0.4);
+                        let r = lyric_line(ui, line, pos, base * 1.3, on, text, muted, muted);
+                        if active {
+                            target = Some(r.rect.center().y - top - view / 2.0);
                         }
                         if r.clicked() {
                             seek_to = Some(line.t);
                         }
                         ui.add_space(4.0);
                     }
+                    ui.add_space(view * 0.4);
                     new_cur = cur;
                 });
+                glide_store(ui, sid, out.state.offset.y, out.content_size.y - out.inner_rect.height(), target);
             }
         }
         let _ = accent;

@@ -23,7 +23,40 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
+/// A soft wash of colour from the top of `r`, fading out downwards.
+fn wash(painter: &egui::Painter, r: Rect, depth: f32, col: Color32) {
+    let top = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(egui::pos2(r.right(), r.top() + depth), Color32::TRANSPARENT);
+    mesh.colored_vertex(egui::pos2(r.left(), r.top() + depth), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 impl App {
+    /// The colour of the open playlist's picture across the top of the window.
+    /// Called before the panels are drawn, so everything lies on top of it.
+    pub fn draw_playlist_wash(&mut self, ctx: &egui::Context) {
+        let View::Playlist(i) = self.view else { return };
+        if !self.ui.playlist_fade_full || !self.ui.dynamic_color {
+            return;
+        }
+        let col = self
+            .playlists
+            .lists
+            .get(i)
+            .filter(|l| !l.image.is_empty())
+            .and_then(|l| self.art_color.get(&format!("pl:{}", l.image)));
+        if let Some(col) = col {
+            let col = c(crate::gfx::vibrant(*col));
+            let depth = self.ui.topbar_height + 260.0;
+            wash(&ctx.layer_painter(egui::LayerId::background()), ctx.screen_rect(), depth, col);
+        }
+    }
+
     pub fn draw_center(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::none()
             .fill(self.panel_fill(self.ui.background))
@@ -97,6 +130,19 @@ impl App {
         let mut acts: Vec<Act> = Vec::new();
         let pl_idx = if let View::Playlist(i) = self.view { Some(i) } else { None };
 
+        // a playlist with a picture takes its colour, like songs take their cover's
+        let pl_col = pl_idx
+            .filter(|_| self.ui.dynamic_color)
+            .and_then(|i| self.playlists.lists.get(i))
+            .filter(|l| !l.image.is_empty())
+            .and_then(|l| self.art_color.get(&format!("pl:{}", l.image)))
+            .map(|col| c(crate::gfx::vibrant(*col)));
+        let accent = pl_col.unwrap_or(accent);
+        // across the whole window it is painted earlier, behind the panels (see draw_playlist_wash)
+        if let Some(col) = pl_col.filter(|_| !self.ui.playlist_fade_full) {
+            wash(ui.painter(), ui.max_rect().expand(18.0), 190.0, col);
+        }
+
         ui.horizontal(|ui| {
             if let Some(i) = pl_idx {
                 let image = self.playlists.lists.get(i).map(|l| l.image.clone()).unwrap_or_default();
@@ -125,7 +171,32 @@ impl App {
                 }
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new(&title).heading().strong());
+                let editing = pl_idx.is_some() && self.rename_playlist.as_ref().map(|r| r.0) == pl_idx;
+                if editing {
+                    if let Some((i, mut name)) = self.rename_playlist.take() {
+                        let r = ui.add(egui::TextEdit::singleline(&mut name).font(egui::TextStyle::Heading).desired_width(320.0));
+                        if r.lost_focus() {
+                            let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if !cancelled && !name.trim().is_empty() {
+                                if let Some(l) = self.playlists.lists.get_mut(i) {
+                                    l.name = name.trim().to_string();
+                                    self.playlists_dirty = true;
+                                }
+                            }
+                        } else {
+                            r.request_focus();
+                            self.rename_playlist = Some((i, name));
+                        }
+                    }
+                } else if let Some(i) = pl_idx {
+                    // click the name to rename the playlist
+                    let r = ui.add(egui::Label::new(RichText::new(&title).heading().strong()).selectable(false).sense(Sense::click()));
+                    if r.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("click to rename").clicked() {
+                        self.rename_playlist = Some((i, title.clone()));
+                    }
+                } else {
+                    ui.label(RichText::new(&title).heading().strong());
+                }
                 ui.label(
                     RichText::new(format!(
                         "{}{}{} tracks",
@@ -164,10 +235,11 @@ impl App {
             if play.clicked() && enabled {
                 acts.push(Act::PlayList(all.clone(), 0));
             }
+            let soft = accent.gamma_multiply(0.22);
             let shuffle = ui
-                .add_enabled_ui(enabled, |ui| self.icon_text_button(ui, "shuffle", "shuffle", accent))
+                .add_enabled_ui(enabled, |ui| self.icon_button_ex(ui, "shuffle", 44.0, accent, Some(soft)))
                 .inner;
-            if shuffle.clicked() && enabled {
+            if shuffle.on_hover_text("shuffle").clicked() && enabled {
                 acts.push(Act::ShufflePlay(all.clone()));
             }
 
@@ -178,27 +250,12 @@ impl App {
                 }
             }
             if let Some(i) = pl_idx {
-                if let Some(mut name) = self.rename_playlist.take() {
-                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0));
-                    if r.lost_focus() {
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty() {
-                            if let Some(l) = self.playlists.lists.get_mut(i) {
-                                l.name = name.trim().to_string();
-                                self.playlists_dirty = true;
-                            }
-                        }
-                    } else {
-                        r.request_focus();
-                        self.rename_playlist = Some(name);
+                // delete sits alone at the far end, away from the play buttons
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.icon_button(ui, "trash", 32.0, muted).on_hover_text("delete playlist").clicked() {
+                        acts.push(Act::DeletePlaylist(i));
                     }
-                } else {
-                    if ui.add(egui::Button::new("rename").min_size(Vec2::new(0.0, 32.0))).clicked() {
-                        self.rename_playlist = Some(title.clone());
-                    }
-                    if ui.add(egui::Button::new("delete").min_size(Vec2::new(0.0, 32.0))).clicked() {
-                        self.delete_playlist(i);
-                    }
-                }
+                });
             }
         });
         ui.add_space(8.0);
@@ -253,7 +310,7 @@ impl App {
         // every song is highlighted in the colour of its own cover
         let row_color = |t: &crate::library::Track, cur: bool| -> Color32 {
             if dyn_on {
-                if let Some(col) = art_color.get(&format!("album:{}", t.album_key())) {
+                if let Some(col) = art_color.get(&t.art_key()) {
                     return c(*col);
                 }
                 if cur {
@@ -364,9 +421,22 @@ impl App {
                     }
                     if let Some(g) = group {
                         let col: Color32 = super::group_color(flags, groups_ref, g);
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(egui::pos2(r.left() + 2.0, r.top() + 2.0), egui::pos2(r.left() + 5.0, r.bottom() - 2.0)),
-                            1.5,
+                        // neighbours of the same group share one unbroken line
+                        let same = |i: usize| visible.get(i).map(|&x| queue.group_id(&lib[x].path) == Some(g)).unwrap_or(false);
+                        let above = vi > 0 && same(vi - 1);
+                        let below = same(vi + 1);
+                        let half = ui.spacing().item_spacing.y / 2.0 + 0.5;
+                        let top = if above { r.top() - half } else { r.top() + 2.0 };
+                        let bottom = if below { r.bottom() + half } else { r.bottom() - 2.0 };
+                        let round = egui::Rounding {
+                            nw: if above { 0.0 } else { 1.5 },
+                            ne: if above { 0.0 } else { 1.5 },
+                            sw: if below { 0.0 } else { 1.5 },
+                            se: if below { 0.0 } else { 1.5 },
+                        };
+                        ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(clip_rect).rect_filled(
+                            Rect::from_min_max(egui::pos2(r.left() + 2.0, top), egui::pos2(r.left() + 5.0, bottom)),
+                            round,
                             col,
                         );
                     }

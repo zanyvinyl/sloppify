@@ -132,7 +132,11 @@ impl App {
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), (cover + 8.0).max(32.0)), Sense::click());
                     let sel = self.view == View::Playlist(i);
                     let dropping = resp.dnd_hover_payload::<DragRows>().is_some();
-                    fade_highlight(ui, rect, ui.visuals().selection.bg_fill, resp.id, sel, resp.hovered() || dropping);
+                    let own = (self.ui.dynamic_color && !l.image.is_empty())
+                        .then(|| self.art_color.get(&format!("pl:{}", l.image)))
+                        .flatten()
+                        .map(|col| c(crate::gfx::vibrant(*col)));
+                    fade_highlight(ui, rect, own.unwrap_or(ui.visuals().selection.bg_fill), resp.id, sel, resp.hovered() || dropping);
                     let img = Rect::from_min_size(rect.min + vec2(4.0, (rect.height() - cover) / 2.0), vec2(cover, cover));
                     let key = format!("pl:{}", l.image);
                     match (l.image.is_empty(), self.art.get(&key)) {
@@ -149,13 +153,31 @@ impl App {
                             ui.painter().text(img.center(), Align2::CENTER_CENTER, ch, FontId::proportional(13.0), muted);
                         }
                     }
-                    ui.painter().text(
-                        pos2(rect.left() + cover + 12.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &l.name,
-                        FontId::proportional(font),
-                        if sel { accent } else { text },
-                    );
+                    let name_col = if sel { own.unwrap_or(accent) } else { text };
+                    if !self.ui.hide_playlist_names {
+                        ui.painter().text(
+                            pos2(rect.left() + cover + 12.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &l.name,
+                            FontId::proportional(font),
+                            name_col,
+                        );
+                    } else if resp.hovered() {
+                        egui::Area::new(egui::Id::new("playlist_name_tip"))
+                            .order(egui::Order::Tooltip)
+                            .interactable(false)
+                            .pivot(if self.ui.sidebar_right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER })
+                            .fixed_pos(if self.ui.sidebar_right {
+                                pos2(img.left() - 10.0, img.center().y)
+                            } else {
+                                pos2(img.right() + 10.0, img.center().y)
+                            })
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&l.name)).extend());
+                                });
+                            });
+                    }
                     if dropping {
                         ui.painter().rect_stroke(rect, rounding, egui::Stroke::new(2.0_f32, accent));
                     }

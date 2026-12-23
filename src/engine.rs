@@ -1,4 +1,5 @@
 use rodio::source::Zero;
+use crate::eq::{Filter, BANDS};
 use rodio::{dynamic_mixer, Decoder, OutputStream, OutputStreamHandle, Source};
 use std::fs::File;
 use std::io::BufReader;
@@ -64,8 +65,28 @@ struct Global {
     level: AtomicU32,
     beats: AtomicU32,
     volume: AtomicU32,
+    /// equalizer gains in dB (all zero when it is off)
+    eq: [AtomicU32; BANDS],
     pause_target: AtomicU32,
     pause_ms: AtomicU32,
+    /// skip the silence at the joins between songs (gapless playback and groups)
+    trim: AtomicBool,
+}
+
+/// samples this quiet (of 32767, about -80 dB) count as no sound at all
+const SILENT: u16 = 3;
+
+/// The frame after the last one with any sound in it.
+fn sound_end(path: &str) -> Option<u64> {
+    let dec = open_at(path, 0).ok()?;
+    let ch = dec.channels().max(1) as u64;
+    let mut last = None;
+    for (i, s) in dec.enumerate() {
+        if s.unsigned_abs() > SILENT {
+            last = Some(i as u64);
+        }
+    }
+    last.map(|i| i / ch + 1)
 }
 
 struct Shared {
@@ -79,6 +100,11 @@ struct Shared {
     frames: AtomicU64,
     rate: AtomicU32,
     seek_ms: AtomicI64,
+    /// where the sound of this song ends, once it has been looked for
+    end_frame: AtomicU64,
+    measured: AtomicBool,
+    /// start at the first sound instead of at the start of the file
+    skip_lead: AtomicBool,
     /// result of a background seek: (seek generation, decoder already at the new position)
     swap: Mutex<Option<(u64, Option<Decoder<BufReader<File>>>)>>,
 }
@@ -108,6 +134,9 @@ impl Shared {
             frames: AtomicU64::new(0),
             rate: AtomicU32::new(rate),
             seek_ms: AtomicI64::new(-1),
+            end_frame: AtomicU64::new(u64::MAX),
+            measured: AtomicBool::new(false),
+            skip_lead: AtomicBool::new(false),
             swap: Mutex::new(None),
         }
     }
@@ -132,6 +161,11 @@ struct Voice {
     silent: bool,
     an: Analyzer,
     frame_sum: f32,
+    eq: Filter,
+    /// frames until the equalizer settings are looked at again
+    eq_wait: u32,
+    /// samples already read from the file but not played yet (backwards)
+    head: Vec<i16>,
 }
 
 fn ramp_toward(cur: f32, target: f32, ms: f32, rate: u32) -> f32 {
@@ -146,6 +180,20 @@ fn ramp_toward(cur: f32, target: f32, ms: f32, rate: u32) -> f32 {
     }
 }
 
+impl Voice {
+    /// Reads past the silent start of the file (30 seconds at most).
+    fn skip_silence(&mut self) {
+        for _ in 0..self.rate as u64 * 30 {
+            let frame: Vec<i16> = (0..self.ch).filter_map(|_| self.inner.next()).collect();
+            if frame.len() < self.ch as usize || frame.iter().any(|s| s.unsigned_abs() > SILENT) {
+                self.head = frame.into_iter().rev().collect();
+                return;
+            }
+            self.sh.frames.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 impl Iterator for Voice {
     type Item = f32;
 
@@ -157,6 +205,7 @@ impl Iterator for Voice {
             }
             let seek = self.sh.seek_ms.swap(-1, Relaxed);
             if seek >= 0 {
+                self.head.clear();
                 self.seek_gen += 1;
                 self.sh
                     .frames
@@ -196,6 +245,9 @@ impl Iterator for Voice {
                 if go {
                     self.started = true;
                     self.sh.started.store(true, Relaxed);
+                    if self.sh.skip_lead.load(Relaxed) && self.g.trim.load(Relaxed) && !self.seeking {
+                        self.skip_silence();
+                    }
                 }
             }
             let target = f32::from_bits(self.sh.target.load(Relaxed));
@@ -208,12 +260,28 @@ impl Iterator for Voice {
             self.pg = ramp_toward(self.pg, pt, self.g.pause_ms.load(Relaxed) as f32, self.rate);
             self.silent = !self.started || self.seeking || (self.pg <= 0.0 && pt <= 0.0);
             self.vol = f32::from_bits(self.g.volume.load(Relaxed));
+            // nothing but silence is left: hand over to the next song now
+            if !self.silent && self.g.trim.load(Relaxed) && self.sh.frames.load(Relaxed) >= self.sh.end_frame.load(Relaxed) {
+                self.sh.finished.store(true, Relaxed);
+                return None;
+            }
+            if self.eq_wait == 0 {
+                self.eq.update(std::array::from_fn(|i| f32::from_bits(self.g.eq[i].load(Relaxed))));
+                self.eq_wait = 128;
+            }
+            self.eq_wait -= 1;
         }
         let out = if self.silent {
             0.0
         } else {
-            match self.inner.next() {
-                Some(s) => s as f32 / 32768.0 * self.gain * self.pg * self.vol,
+            match self.head.pop().or_else(|| self.inner.next()) {
+                Some(s) => {
+                    let mut x = s as f32 / 32768.0;
+                    if !self.eq.flat() {
+                        x = self.eq.run(self.idx as usize, x);
+                    }
+                    x * self.gain * self.pg * self.vol
+                }
                 None => {
                     self.sh.finished.store(true, Relaxed);
                     return None;
@@ -314,6 +382,8 @@ impl Engine {
             volume: AtomicU32::new(volume.max(0.0).powf(exp).to_bits()),
             pause_target: AtomicU32::new(1.0f32.to_bits()),
             pause_ms: AtomicU32::new(0),
+            trim: AtomicBool::new(false),
+            eq: std::array::from_fn(|_| AtomicU32::new(0)),
         });
         Some(Self {
             handle,
@@ -353,6 +423,9 @@ impl Engine {
             silent: true,
             an: Analyzer::new(rate),
             frame_sum: 0.0,
+            eq: Filter::new(rate, ch),
+            eq_wait: 0,
+            head: Vec::new(),
         });
         Ok(Slot {
             sh,
@@ -383,7 +456,22 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_trim(&self, on: bool) {
+        self.g.trim.store(on, Relaxed);
+    }
+
     pub fn preload(&mut self, path: &str) {
+        // find where the playing song falls silent, in the background, once
+        if let Some(cur) = self.cur.as_ref() {
+            if self.g.trim.load(Relaxed) && !cur.sh.measured.swap(true, Relaxed) {
+                let (sh, file) = (cur.sh.clone(), cur.path.clone());
+                std::thread::spawn(move || {
+                    if let Some(end) = sound_end(&file) {
+                        sh.end_frame.store(end, Relaxed);
+                    }
+                });
+            }
+        }
         if self.next.as_ref().map(|n| n.path == path).unwrap_or(false) {
             return;
         }
@@ -393,6 +481,7 @@ impl Engine {
         }
         if let Ok(slot) = self.make_voice(path, Some(cur.sh.clone()), false) {
             slot.sh.ramp_ms.store(0, Relaxed);
+            slot.sh.skip_lead.store(true, Relaxed);
             self.next = Some(slot);
         }
     }
@@ -509,6 +598,13 @@ impl Engine {
     pub fn set_exp(&mut self, e: f32) {
         self.exp = e;
         self.set_volume(self.volume);
+    }
+
+    pub fn set_eq(&self, on: bool, gains: [f32; BANDS]) {
+        for (slot, g) in self.g.eq.iter().zip(gains) {
+            let g = if on { g.clamp(-crate::eq::RANGE, crate::eq::RANGE) } else { 0.0 };
+            slot.store(g.to_bits(), Relaxed);
+        }
     }
 
     #[allow(dead_code)]

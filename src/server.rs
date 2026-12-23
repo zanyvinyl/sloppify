@@ -150,6 +150,19 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
             .unwrap_or_default();
         return reply(&mut s, "200 OK", "application/json", serde_json::to_string(&list).unwrap_or_default().as_bytes());
     }
+    if let Some(id) = path.strip_prefix("/api/cover/") {
+        let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
+        let jpg = file.and_then(|f| crate::library::load_cover(&f, 640)).and_then(|(size, rgba)| {
+            let img = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba)?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+            Some(out.into_inner())
+        });
+        return match jpg {
+            Some(b) => reply(&mut s, "200 OK", "image/jpeg", &b),
+            None => reply(&mut s, "404 Not Found", "text/plain", b"no cover"),
+        };
+    }
     if let Some(id) = path.strip_prefix("/api/stream/") {
         let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
         let Some(file) = file else { return reply(&mut s, "404 Not Found", "text/plain", b"no such song") };

@@ -33,6 +33,12 @@ fn parse_clock(s: &str) -> Option<f32> {
     if let Some(v) = s.strip_suffix('s') {
         return v.trim().parse::<f32>().ok();
     }
+    if let Some(v) = s.strip_suffix('h') {
+        return v.trim().parse::<f32>().ok().map(|x| x * 3600.0);
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return v.trim().parse::<f32>().ok().map(|x| x * 60.0);
+    }
     let parts: Vec<&str> = s.split(':').collect();
     let mut total = 0.0;
     for p in &parts {
@@ -128,10 +134,18 @@ pub fn parse_ttml(text: &str) -> Option<Lyrics> {
     let mut lines = Vec::new();
     let mut any_words = false;
     for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
-        let Some(t) = p.attribute("begin").and_then(parse_clock) else { continue };
-        let end = p.attribute("end").and_then(parse_clock).unwrap_or(t + 5.0);
         let mut words: Vec<Word> = Vec::new();
         collect_words(p, &mut words);
+        // some files only time the words, not the line around them
+        let Some(t) = p.attribute("begin").and_then(parse_clock).or_else(|| words.first().map(|w| w.t)) else { continue };
+        let end = p.attribute("end").and_then(parse_clock).or_else(|| words.last().map(|w| w.end)).unwrap_or(t + 5.0);
+        // the standard also allows word times that count from the start of their line
+        if t > 0.5 && !words.is_empty() && words.iter().all(|w| w.t < t - 0.5 && w.end <= end - t + 0.5) {
+            for w in &mut words {
+                w.t += t;
+                w.end += t;
+            }
+        }
         let text_all: String = if words.is_empty() {
             p.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect::<String>().trim().to_string()
         } else {
@@ -182,6 +196,66 @@ pub fn import_file(song: &str, src: &str) -> Result<(), String> {
     std::fs::write(cache_path(song, ext), text).map_err(|e| e.to_string())
 }
 
+fn clock(t: f32) -> String {
+    let ms = (t.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Writes timed lines as Apple style word-by-word TTML.
+pub fn to_ttml(lines: &[Line]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" itunes:timing=\"Word\">\n<body>\n<div>\n",
+    );
+    for l in lines {
+        out.push_str(&format!("<p begin=\"{}\" end=\"{}\">", clock(l.t), clock(l.end)));
+        if l.words.is_empty() {
+            out.push_str(&escape(&l.text));
+        }
+        for w in &l.words {
+            out.push_str(&format!("<span begin=\"{}\" end=\"{}\">{}</span>", clock(w.t), clock(w.end), escape(w.text.trim_end())));
+            if w.text.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push_str("</p>\n");
+    }
+    out.push_str("</div>\n</body>\n</tt>\n");
+    out
+}
+
+/// Line-by-line LRC (the format has no standard way to time single words).
+pub fn to_lrc(lines: &[Line]) -> String {
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        let stamp = |t: f32| {
+            let cs = (t.max(0.0) * 100.0).round() as u64;
+            format!("[{:02}:{:02}.{:02}]", cs / 6000, cs / 100 % 60, cs % 100)
+        };
+        out.push_str(&format!("{}{}\n", stamp(l.t), l.text.trim()));
+        // an empty line clears the text during a longer pause
+        if lines.get(i + 1).map(|n| n.t - l.end > 3.0).unwrap_or(true) {
+            out.push_str(&format!("{}\n", stamp(l.end)));
+        }
+    }
+    out
+}
+
+/// Where the lyrics maker keeps unfinished work for a song.
+pub fn draft_path(song: &str) -> std::path::PathBuf {
+    cache_path(song, "draft.ttml")
+}
+
+/// Makes these lyrics the ones shown for a song.
+pub fn save_for(song: &str, ttml: &str) -> Result<(), String> {
+    forget(song);
+    let _ = std::fs::write(cache_path(song, "nottml"), "manual");
+    std::fs::write(cache_path(song, "ttml"), ttml).map_err(|e| e.to_string())
+}
+
 /// How long to wait before asking again for a song that had no TTML.
 const TTML_RETRY_SECS: u64 = 7 * 24 * 3600;
 
@@ -216,11 +290,10 @@ fn extract_ttml(body: &str) -> Option<String> {
     Some(xml)
 }
 
-/// Word-synced (Apple Music style) lyrics from the community BetterLyrics service.
-fn fetch_ttml(artist: &str, title: &str, album: &str, duration: u32) -> Option<String> {
+fn request_ttml(artist: &str, title: &str, album: &str, duration: u32) -> Result<Option<String>, ()> {
     let mut req = ureq::get("https://lyrics-api.boidu.dev/getLyrics")
         .set("User-Agent", "sloppify/0.3")
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
         .query("a", artist)
         .query("s", title);
     if !album.is_empty() {
@@ -229,8 +302,30 @@ fn fetch_ttml(artist: &str, title: &str, album: &str, duration: u32) -> Option<S
     if duration > 0 {
         req = req.query("d", &duration.to_string());
     }
-    let body = req.call().ok()?.into_string().ok()?;
-    extract_ttml(&body)
+    match req.call() {
+        Ok(r) => Ok(r.into_string().ok().and_then(|b| extract_ttml(&b))),
+        Err(ureq::Error::Status(429, _)) => Err(()),
+        Err(ureq::Error::Status(code, _)) if code < 500 => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn has_words(xml: &str) -> bool {
+    parse_ttml(xml).map(|l| l.word_synced).unwrap_or(false)
+}
+
+/// Word-synced (Apple Music style) lyrics from the community BetterLyrics service.
+/// `Err` means the service could not be asked, so the song is tried again next time.
+fn fetch_ttml(artist: &str, title: &str, album: &str, duration: u32) -> Result<Option<String>, ()> {
+    let first = request_ttml(artist, title, album, duration)?;
+    if first.as_deref().map(has_words).unwrap_or(false) || (album.is_empty() && duration == 0) {
+        return Ok(first);
+    }
+    // a different album or length tag can match a release that only has line timing
+    match request_ttml(artist, title, "", 0) {
+        Ok(Some(x)) if has_words(&x) => Ok(Some(x)),
+        _ => Ok(first),
+    }
 }
 
 fn from_value(v: &Value) -> Option<String> {
@@ -320,7 +415,7 @@ pub fn get(
         }
     }
     if let Ok(s) = std::fs::read_to_string(cache_path(path, "ttml")) {
-        return Some(labeled(parse_any(&s), "saved"));
+        return Some(labeled(parse_any(&s), "saved ttml"));
     }
     // a lyrics file the user picked by hand always wins
     let manual = std::fs::read_to_string(cache_path(path, "nottml")).map(|t| t == "manual").unwrap_or(false);
@@ -340,14 +435,15 @@ pub fn get(
     // word-synced TTML beats everything that is downloaded, including lyrics saved earlier from lrclib
     if online && ttml_lookup_allowed(path) {
         match fetch_ttml(artist, title, album, duration) {
-            Some(x) => {
+            Ok(Some(x)) => {
                 let _ = std::fs::write(cache_path(path, "ttml"), &x);
                 let _ = std::fs::remove_file(cache_path(path, "nottml"));
-                return Some(labeled(parse_any(&x), "ttml (betterlyrics)"));
+                return Some(labeled(parse_any(&x), "betterlyrics"));
             }
-            None => {
+            Ok(None) => {
                 let _ = std::fs::write(cache_path(path, "nottml"), "miss");
             }
+            Err(()) => {}
         }
     }
     if let Ok(s) = std::fs::read_to_string(cache_path(path, "lrc")) {
@@ -386,6 +482,20 @@ mod tests {
         assert!(extract_ttml(&j).is_some());
         assert!(extract_ttml(r#"{"error":"not found"}"#).is_none());
         assert!(extract_ttml("<html>nope</html>").is_none());
+    }
+
+    #[test]
+    fn made_lyrics_round_trip() {
+        let line = Line {
+            t: 1.0,
+            end: 2.0,
+            text: "a<b & c".into(),
+            words: vec![Word { t: 1.0, end: 1.5, text: "a<b ".into() }, Word { t: 1.5, end: 2.0, text: "& c".into() }],
+        };
+        let l = parse_ttml(&to_ttml(&[line])).unwrap();
+        assert!(l.word_synced);
+        assert_eq!(l.lines[0].text, "a<b & c");
+        assert!((l.lines[0].words[1].t - 1.5).abs() < 0.01);
     }
 
     #[test]

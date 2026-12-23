@@ -125,6 +125,13 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
             line(vec![pt(1.0, 0.35), pt(0.35, 0.35), pt(0.35, 1.0)]);
             line(vec![pt(-0.35, 1.0), pt(-0.35, 0.35), pt(-1.0, 0.35)]);
         }
+        "trash" => {
+            line(vec![pt(-0.85, -0.55), pt(0.85, -0.55)]);
+            line(vec![pt(-0.3, -0.55), pt(-0.3, -0.85), pt(0.3, -0.85), pt(0.3, -0.55)]);
+            line(vec![pt(-0.65, -0.55), pt(-0.5, 0.9), pt(0.5, 0.9), pt(0.65, -0.55)]);
+            line(vec![pt(-0.2, -0.2), pt(-0.17, 0.55)]);
+            line(vec![pt(0.2, -0.2), pt(0.17, 0.55)]);
+        }
         "plus" => {
             line(vec![pt(-0.8, 0.0), pt(0.8, 0.0)]);
             line(vec![pt(0.0, -0.8), pt(0.0, 0.8)]);
@@ -136,39 +143,6 @@ pub fn paint_icon(p: &Painter, name: &str, c: Pos2, r: f32, col: Color32) {
 impl App {
     pub fn icon_button(&mut self, ui: &mut egui::Ui, name: &str, size: f32, color: Color32) -> egui::Response {
         self.icon_button_ex(ui, name, size, color, None)
-    }
-
-    /// A button with a player icon and a text next to it (the icon is the same one the player uses,
-    /// including a custom picture the profile may have set for it).
-    pub fn icon_text_button(&mut self, ui: &mut egui::Ui, name: &str, label: &str, color: Color32) -> egui::Response {
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
-        let pad = ui.spacing().button_padding;
-        let icon_d = galley.size().y.max(16.0) + 2.0;
-        let h = (galley.size().y + pad.y * 2.0).max(32.0);
-        let w = pad.x * 2.0 + icon_d + 6.0 + galley.size().x;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-        let vis = *ui.style().interact(&resp);
-        ui.painter().rect(rect, vis.rounding, vis.weak_bg_fill, vis.bg_stroke);
-        let ir = Rect::from_min_size(egui::pos2(rect.left() + pad.x, rect.center().y - icon_d / 2.0), Vec2::splat(icon_d));
-        let mut done = false;
-        if let Some(path) = self.ui.icons.get(name).cloned() {
-            let t = ui.ctx().input(|i| i.time);
-            if let Some(a) = self.anim(&path, 128, 0.0) {
-                let tex = a.at(t).id();
-                let [iw, ih] = a.size;
-                let fit = (icon_d / iw.max(ih) as f32).min(10.0);
-                let sz = Vec2::new(iw as f32 * fit, ih as f32 * fit);
-                egui::Image::new((tex, sz)).paint_at(ui, Rect::from_center_size(ir.center(), sz));
-                done = true;
-            }
-        }
-        if !done {
-            paint_icon(ui.painter(), name, ir.center(), icon_d * 0.42 * self.ui.icon_scale, color);
-        }
-        let tp = egui::pos2(ir.right() + 6.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(tp, galley, color);
-        resp.on_hover_cursor(CursorIcon::PointingHand)
     }
 
     pub fn icon_button_ex(

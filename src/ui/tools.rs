@@ -67,8 +67,9 @@ const YT_FORMATS: [&str; 3] = ["mp3", "m4a", "flac"];
 
 #[derive(Default)]
 pub struct ToolsState {
-    /// 0 = the list, 2 = audio editor, 3 = youtube downloader
+    /// 0 = the list, 2 = audio editor, 3 = youtube downloader, 4 = lyrics maker
     pub tool: u8,
+    pub maker: super::lyricmaker::MakerState,
     pub ed: EditorState,
     pub yt: YtState,
 }
@@ -82,18 +83,24 @@ impl App {
         let (muted, accent, surface) = (c(self.ui.muted), self.accent_c(), c(self.ui.surface));
         ui.horizontal(|ui| {
             ui.label(RichText::new("tools").heading().strong());
-            if self.tools.tool != 0 && ui.button("all tools").clicked() {
-                self.tools.tool = 0;
+            if self.tools.tool != 0 {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("back").clicked() {
+                        self.tools.tool = 0;
+                    }
+                });
             }
         });
         ui.add_space(8.0);
         match self.tools.tool {
             2 => self.editor_panel(ui),
             3 => self.youtube_panel(ui),
+            4 => self.lyric_maker(ui),
             _ => {
                 let rounding = self.ui.rounding;
                 for (id, name, text) in [
                     (2u8, "audio editor", "Trim a song, add fades, change the volume, speed and pitch, then save it as an mp3 (or wav)."),
+                    (4u8, "lyrics maker", "Time your own word-by-word lyrics on a timeline and save them as .ttml or .lrc."),
                     (3u8, "youtube downloader", "Download the audio of a youtube link (or a search) into your music folder with yt-dlp."),
                 ] {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(620.0), 72.0), Sense::click());
@@ -178,12 +185,15 @@ impl App {
             cmd.current_dir(&folder)
                 .args(["-x", "--audio-format", fmt, "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--newline", "--no-colors"])
                 .args(["-o", "%(artist,uploader)s - %(title)s.%(ext)s"])
+                // report every finished file, so its name and tags can be tidied afterwards
+                .args(["--no-simulate", "--no-quiet", "--progress", "--print", "after_move:__file__%(filepath)s"])
                 .arg(if playlist { "--yes-playlist" } else { "--no-playlist" })
                 .arg("--")
                 .arg(&target)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            let mut files: Vec<String> = Vec::new();
             let ok = match cmd.spawn() {
                 Err(e) => {
                     push(format!("could not start yt-dlp ({e}). install it from github.com/yt-dlp/yt-dlp (ffmpeg is needed too)"));
@@ -203,7 +213,10 @@ impl App {
                     });
                     if let Some(out) = child.stdout.take() {
                         for line in BufReader::new(out).lines().map_while(Result::ok) {
-                            push(line);
+                            match line.strip_prefix("__file__") {
+                                Some(f) => files.push(f.to_string()),
+                                None => push(line),
+                            }
                             ctx.request_repaint();
                         }
                     }
@@ -213,6 +226,10 @@ impl App {
                     child.wait().map(|s| s.success()).unwrap_or(false)
                 }
             };
+            for f in &files {
+                push(crate::ytmeta::tidy(f));
+                ctx.request_repaint();
+            }
             push(if ok { "done, the songs were added to your library".into() } else { "finished with errors".into() });
             running.store(false, Ordering::Relaxed);
             run(&tx, &ctx, move |a| {

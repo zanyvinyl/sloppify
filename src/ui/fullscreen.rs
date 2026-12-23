@@ -41,6 +41,8 @@ pub struct FsRuntime {
     /// the window was made fullscreen by this player, so it is the one to undo it
     pub window_set: bool,
     pub last_lyric: Option<usize>,
+    /// a hidden player bar is showing because the pointer went to the bottom
+    pub bar_peek: bool,
 }
 
 /// Where everything goes.
@@ -55,7 +57,7 @@ struct Geo {
 fn target_ok(r: &Region) -> bool {
     matches!(
         r,
-        Region::FsGlobal | Region::FsBackground | Region::FsCover | Region::FsText | Region::FsLyrics | Region::FsBar | Region::Icon(_) | Region::SeekBar
+        Region::FsGlobal | Region::FsBackground | Region::FsCover | Region::FsText | Region::FsLyrics | Region::FsBar | Region::Icon(_) | Region::SeekBar | Region::Stickers
     )
 }
 
@@ -147,6 +149,9 @@ impl App {
             return;
         }
         self.fs_open = on;
+        // the two screens have their own elements
+        self.sel_sticker = None;
+        self.drag_sticker = None;
         if on {
             self.fs_rt.hide_lyrics = false;
             self.fs_rt.last_lyric = None;
@@ -168,7 +173,7 @@ impl App {
             self.fs_rt.cover_bg = None;
             self.fs_rt.state = AnimState::Idle;
             self.fs_rt.anim_track.clear();
-            if is_fs_region(&self.edit_target) {
+            if is_fs_region(&self.edit_target) || self.edit_target == Region::Stickers {
                 self.edit_target = Region::Global;
             }
         }
@@ -395,32 +400,77 @@ impl App {
         self.reg(Region::FsBackground, screen);
         let fs = self.ui.fs.clone();
         let fg = if image_bg { Color32::WHITE } else { c(self.ui.text) };
+        // only what is on this screen can be snapped to
+        self.anchor_rects.clear();
+        self.draw_stickers(ctx, false);
         if fs.show_bar {
             self.fs_bar(ctx, &fs);
+        } else {
+            self.fs_peek_bar(ctx, &fs);
         }
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             let rect = ui.max_rect();
             self.fs_content(ui, rect, &fs, fg);
         });
+        self.draw_stickers(ctx, true);
         self.fs_corner(ctx);
     }
 
-    fn fs_bar(&mut self, ctx: &egui::Context, fs: &FsLayout) {
+    fn fs_bar_frame(&self, fs: &FsLayout) -> egui::Frame {
         let p = c(self.ui.panel);
         let fill = Color32::from_rgba_unmultiplied(p.r(), p.g(), p.b(), (fs.bar_opacity.clamp(0.0, 1.0) * 255.0) as u8);
-        let frame = egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(14.0, 8.0));
-        let out = egui::TopBottomPanel::bottom("fs_bar").exact_height(fs.bar_height).frame(frame).show(ctx, |ui| {
-            StripBuilder::new(ui)
-                .size(Size::relative(0.28).at_least(160.0))
-                .size(Size::remainder())
-                .size(Size::relative(0.30).at_least(220.0))
-                .horizontal(|mut strip| {
-                    strip.cell(|ui| self.fs_bar_left(ui));
-                    // the same controls and seek bar as the normal player bar, with the same icons
-                    strip.cell(|ui| self.bar_center(ui));
-                    strip.cell(|ui| self.fs_bar_right(ui));
+        egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(14.0, 8.0))
+    }
+
+    fn fs_bar_contents(&mut self, ui: &mut egui::Ui) {
+        StripBuilder::new(ui)
+            .size(Size::relative(0.28).at_least(160.0))
+            .size(Size::remainder())
+            .size(Size::relative(0.30).at_least(220.0))
+            .horizontal(|mut strip| {
+                strip.cell(|ui| self.fs_bar_left(ui));
+                // the same controls and seek bar as the normal player bar, with the same icons
+                strip.cell(|ui| self.bar_center(ui));
+                strip.cell(|ui| self.fs_bar_right(ui));
+            });
+    }
+
+    fn fs_bar(&mut self, ctx: &egui::Context, fs: &FsLayout) {
+        let out = egui::TopBottomPanel::bottom("fs_bar")
+            .exact_height(fs.bar_height)
+            .frame(self.fs_bar_frame(fs))
+            .show_separator_line(false)
+            .show(ctx, |ui| self.fs_bar_contents(ui));
+        self.anchor_rects.insert("player_bar".into(), out.response.rect);
+        self.reg(Region::FsBar, out.response.rect);
+    }
+
+    /// The hidden player bar slides up over the page while the pointer is at the very bottom.
+    fn fs_peek_bar(&mut self, ctx: &egui::Context, fs: &FsLayout) {
+        let screen = ctx.screen_rect();
+        let (pointer, down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+        // opens at the bottom edge, stays while the pointer is over it (or a slider is being dragged)
+        let reach = if self.fs_rt.bar_peek { fs.bar_height + 4.0 } else { 6.0 };
+        self.fs_rt.bar_peek = pointer.map_or(false, |p| p.y >= screen.bottom() - reach) || (self.fs_rt.bar_peek && down);
+        let t = ctx.animate_bool_with_time(Id::new("fs_peek"), self.fs_rt.bar_peek, 0.18);
+        if t <= 0.0 {
+            return;
+        }
+        let frame = self.fs_bar_frame(fs);
+        let out = egui::Area::new(Id::new("fs_peek_bar"))
+            .order(Order::Middle)
+            .constrain(false)
+            .fixed_pos(pos2(screen.left(), screen.bottom() - fs.bar_height * t))
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    let size = vec2(screen.width() - 28.0, fs.bar_height - 16.0);
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_size(size);
+                        self.fs_bar_contents(ui);
+                    });
                 });
-        });
+            });
+        self.anchor_rects.insert("player_bar".into(), out.response.rect);
         self.reg(Region::FsBar, out.response.rect);
     }
 
@@ -575,39 +625,55 @@ impl App {
         let mut seek_to: Option<f32> = None;
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
         cui.set_clip_rect(rect);
-        egui::ScrollArea::vertical()
+        let sid = egui::Id::new("fs_glide");
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("fs_lyrics")
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(&mut cui, |ui| {
-                ui.add_space(rect.height() * 0.35);
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(y) = super::right::glide(&cui, sid, last != cur) {
+            area = area.vertical_scroll_offset(y);
+        }
+        let mut target = None;
+        let out = area.show(&mut cui, |ui| {
+                // where the scrolled content starts (the padding below is part of it)
+                let top = ui.min_rect().top();
+                // half a screen of room, so even the first and last line can sit in the middle
+                ui.add_space(rect.height() * 0.5);
+                // lines turn transparent towards the top and bottom edge
+                let edge = (rect.height() * 0.24).max(1.0);
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(super::EDGE_FADE), (rect, edge)));
+                let fade = |y: f32| super::edge_fade(rect, edge, y);
                 for (i, line) in l.lines.iter().enumerate() {
                     if !l.synced {
-                        ui.add(egui::Label::new(RichText::new(&line.text).size(size * 0.8).color(fg.linear_multiply(0.85))));
+                        let a = fade(ui.cursor().top() + size * 0.5);
+                        ui.add(egui::Label::new(RichText::new(&line.text).size(size * 0.8).color(fg.linear_multiply(0.85 * a))));
                         ui.add_space(8.0);
                         continue;
                     }
                     let active = Some(i) == cur;
-                    let sz = if active { size * 1.15 } else { size };
                     // lines get dimmer the further they are from the one being sung
                     let dist = cur.map(|c| (i as f32 - c as f32).abs()).unwrap_or(1.0);
-                    let dim = if active { 1.0 } else { (0.55 - dist * 0.06).max(0.22) };
-                    let r = if active && !line.words.is_empty() {
-                        super::right::word_line(ui, line, pos, sz, fg, fg.linear_multiply(0.45))
-                    } else {
-                        let rt = RichText::new(if line.text.is_empty() { "♪" } else { &line.text }).size(sz).color(fg.linear_multiply(dim));
-                        ui.add(egui::Label::new(rt).sense(egui::Sense::click()))
-                    };
-                    if active && last != cur {
-                        r.scroll_to_me(Some(Align::Center));
+                    let dim = (0.55 - dist * 0.06).max(0.22);
+                    let dim = ui.ctx().animate_value_with_time(egui::Id::new(("fs_dim", i)), dim, 0.4);
+                    let on = ui.ctx().animate_bool_with_time(egui::Id::new(("fs_on", i)), active, 0.4);
+                    let a = fade(ui.cursor().top() + size * 0.6);
+                    let r = ui
+                        .scope(|ui| {
+                            ui.set_opacity(a);
+                            super::right::lyric_line(ui, line, pos, size, on, fg, fg.linear_multiply(dim), fg.linear_multiply(0.45))
+                        })
+                        .inner;
+                    if active {
+                        target = Some(r.rect.center().y - top - rect.height() / 2.0);
                     }
                     if r.clicked() {
                         seek_to = Some(line.t);
                     }
-                    ui.add_space(sz * 0.35);
+                    ui.add_space(size * 0.35);
                 }
                 ui.add_space(rect.height() * 0.5);
-            });
+        });
+        super::right::glide_store(&cui, sid, out.state.offset.y, out.content_size.y - out.inner_rect.height(), target);
         self.fs_rt.last_lyric = cur;
         self.lyrics = Some(l);
         if let Some(t) = seek_to {
@@ -764,7 +830,10 @@ impl App {
             });
         }
         if reset {
+            // the added elements are not part of the layout being reset
+            let stickers = std::mem::take(&mut self.ui.fs.stickers);
             self.ui.fs = FsLayout::default();
+            self.ui.fs.stickers = stickers;
         }
         if recheck {
             self.fs_recheck();

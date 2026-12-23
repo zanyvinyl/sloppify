@@ -4,7 +4,7 @@
 
 A local/hosted music player for all three major operating systems, with automatic lyrics, Discord rich presence, a built-in metadata editor, a yt-dlp downloader, and a fully customizable interface (down to the name and icon of the app).
 
-> ⚠️ good to point out that Sloppify is (unfortunately) fully vibecoded (Sonnet 5.5, specifically). I've been testing and fixing bugs on many different machines and operating systems (I use all three), so don't set your hopes too low.
+> ⚠️ good to point out that Sloppify is (unfortunately) fully vibecoded (with sonnet specifically). I've been testing and fixing bugs on many different machines and operating systems (I use all three), so don't set your hopes too low.
 
 ![main window](repo_assets/main.png)
 
@@ -13,8 +13,6 @@ A local/hosted music player for all three major operating systems, with automati
 *Screenshots were taken mid-development and may change.*
 
 ## Install
-
-The installers set up everything Sloppify needs, **including ffmpeg and yt-dlp**.
 
 ### Linux / macOS
 
@@ -52,9 +50,10 @@ Settings > appearance profiles. Press **customize the interface** (or the pencil
 ## Self-hosting
 
 <details>
-<summary><b>Host your music and play it on other devices</b></summary>
+<summary><b>Self-hosting Instructions</b></summary>
 
-You can host from a separate always-on machine (headless), or from the app while it's open.
+
+You can host from another system (headless), or from the app while it's open.
 
 ### Headless
 
@@ -78,7 +77,7 @@ Go to settings > server, tick **host my songs**, and set a port and password. If
 
 ### Connecting
 
-On the other device, go to settings > server > **remote songs**, enter the address and password, and press connect. The songs appear in your library and cache when played. Right-click a song to download it locally.
+On the other device, go to **settings > server > remote songs**, enter the address and password, and press connect. The songs appear in your library and cache when played. Right-click a song to download it locally.
 
 Connecting from outside your home network (a friend, or you away from home) needs port forwarding for that port on the host's router, and you connect with the host's public IP. If a device on your own network can't connect, check that both are on the same network and that the host's firewall allows the port.
 

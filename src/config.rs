@@ -85,6 +85,9 @@ pub struct Settings {
     pub discord_cover: bool,
     pub volume: f32,
     pub volume_exp: f32,
+    pub eq_on: bool,
+    /// gain of each equalizer band in dB
+    pub eq_bands: [f32; crate::eq::BANDS],
     pub shuffle: bool,
     pub repeat: Repeat,
     pub fade_ms: u32,
@@ -149,6 +152,8 @@ impl Default for Settings {
             discord_cover: true,
             volume: 0.7,
             volume_exp: 3.0,
+            eq_on: false,
+            eq_bands: [0.0; crate::eq::BANDS],
             shuffle: false,
             repeat: Repeat::Off,
             fade_ms: 200,
@@ -366,6 +371,10 @@ pub struct UiProfile {
     pub show_sidebar: bool,
     pub show_right_panel: bool,
     pub show_playlists_in_sidebar: bool,
+    /// sidebar playlists show only their picture; the name pops up on hover
+    pub hide_playlist_names: bool,
+    /// the colour wash of a playlist covers the whole top of the window, not just the middle panel
+    pub playlist_fade_full: bool,
     pub show_album_column: bool,
     pub show_duration_column: bool,
     pub show_track_numbers: bool,
@@ -449,6 +458,8 @@ pub struct FsLayout {
     /// border line around the background: width in px and opacity (0 = hidden)
     pub bg_border: f32,
     pub bg_border_alpha: f32,
+    /// pictures and audio-reactive elements placed on the fullscreen player (separate from the main window's)
+    pub stickers: Vec<Sticker>,
     /// look for an animated album cover (artwork.m8tec.top) and use it as the background
     pub use_animated: bool,
     /// also make the window itself fullscreen
@@ -487,6 +498,7 @@ impl Default for FsLayout {
             bg_dim: 0.45,
             bg_border: 3.0,
             bg_border_alpha: 0.0,
+            stickers: vec![],
             use_animated: true,
             window_fullscreen: true,
             layout: "side".into(),
@@ -534,6 +546,8 @@ impl Default for UiProfile {
             show_sidebar: true,
             show_right_panel: true,
             show_playlists_in_sidebar: true,
+            hide_playlist_names: false,
+            playlist_fade_full: false,
             show_album_column: true,
             show_duration_column: true,
             show_track_numbers: true,

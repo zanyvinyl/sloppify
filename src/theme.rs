@@ -137,6 +137,21 @@ pub fn apply(ctx: &egui::Context, p: &UiProfile, dynamic: Option<[u8; 3]>) {
     });
 }
 
+/// Some fonts (pixel fonts especially) sit high or low in their line, so button text looks off-centre.
+/// This measures where a capital letter lands and shifts the font so it is in the middle.
+fn centered(bytes: Vec<u8>) -> egui::FontData {
+    use ab_glyph::Font;
+    let shift = ab_glyph::FontRef::try_from_slice(&bytes).ok().and_then(|f| {
+        let cap = f.outline(f.glyph_id('H'))?.bounds;
+        let cap = (cap.max.y - cap.min.y).abs();
+        let height = f.ascent_unscaled() - f.descent_unscaled() + f.line_gap_unscaled();
+        (height > 0.0).then(|| (height / 2.0 - (f.ascent_unscaled() - cap / 2.0)) / height)
+    });
+    let mut data = egui::FontData::from_owned(bytes);
+    data.tweak.y_offset_factor = shift.unwrap_or(0.0).clamp(-0.2, 0.2);
+    data
+}
+
 pub fn apply_font(ctx: &egui::Context, path: &str) -> Result<(), String> {
     let mut fonts = egui::FontDefinitions::default();
     // empty = the system font (falls back to the built in one), "@builtin" = the built in one on purpose
@@ -144,21 +159,21 @@ pub fn apply_font(ctx: &egui::Context, path: &str) -> Result<(), String> {
     if let Some(sp) = sys_font {
         if let Ok(bytes) = std::fs::read(&sp) {
             if ab_glyph::FontRef::try_from_slice(&bytes).is_ok() {
-                fonts.font_data.insert("system".into(), egui::FontData::from_owned(bytes));
+                fonts.font_data.insert("system".into(), centered(bytes));
                 if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                     f.insert(0, "system".into());
                 }
             }
         }
     } else if path == "@montserrat" {
-        fonts.font_data.insert("montserrat".into(), egui::FontData::from_static(include_bytes!("../assets/Montserrat-Regular.ttf")));
+        fonts.font_data.insert("montserrat".into(), centered(include_bytes!("../assets/Montserrat-Regular.ttf").to_vec()));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             f.insert(0, "montserrat".into());
         }
     } else if !path.is_empty() && path != "@builtin" {
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read font: {e}"))?;
         ab_glyph::FontRef::try_from_slice(&bytes).map_err(|_| "that font file is not supported".to_string())?;
-        fonts.font_data.insert("custom".into(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert("custom".into(), centered(bytes));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             f.insert(0, "custom".into());
         }

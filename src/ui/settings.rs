@@ -2,7 +2,28 @@ use crate::app::{run, App};
 use crate::dialog::{self, Kind};
 use crate::lastfm;
 use crate::theme::c;
-use eframe::egui::{self, RichText};
+use crate::eq;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
+
+/// A settings section on its own rounded card.
+struct Card {
+    title: String,
+    fill: egui::Color32,
+    rounding: f32,
+}
+
+impl Card {
+    fn show(self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+        egui::Frame::none().fill(self.fill).rounding(self.rounding).inner_margin(egui::Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+            ui.set_width((ui.available_width()).min(600.0));
+            egui::CollapsingHeader::new(RichText::new(self.title).strong().size(16.0)).default_open(true).show_unindented(ui, |ui| {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                add(ui);
+            });
+        });
+    }
+}
 
 impl App {
     pub fn pick_then(&self, kind: Kind, f: impl FnOnce(&mut App, String) + Send + 'static) {
@@ -21,6 +42,7 @@ impl App {
             self.settings_identity(ui);
             self.settings_library(ui);
             self.settings_playback(ui);
+            self.settings_equalizer(ui);
             self.settings_lastfm(ui);
             self.settings_server(ui);
             self.settings_lyrics_discord(ui);
@@ -29,8 +51,8 @@ impl App {
         });
     }
 
-    fn section(&self, title: &str) -> egui::CollapsingHeader {
-        egui::CollapsingHeader::new(RichText::new(title).strong().size(16.0)).default_open(true)
+    fn section(&self, title: &str) -> Card {
+        Card { title: title.to_string(), fill: c(self.ui.surface).gamma_multiply(0.45), rounding: self.ui.rounding.min(14.0) }
     }
 
     fn settings_identity(&mut self, ui: &mut egui::Ui) {
@@ -66,11 +88,6 @@ impl App {
             if ui.button("update launcher entry").clicked() {
                 self.write_launcher();
             }
-            ui.label(
-                RichText::new("applies to the window, top bar and discord. the media widget updates on restart.")
-                    .small()
-                    .color(muted),
-            );
         });
         ui.add_space(8.0);
     }
@@ -106,7 +123,6 @@ impl App {
                 }
                 ui.label(RichText::new(format!("{} tracks", self.library.len())).color(muted));
             });
-            ui.label(RichText::new("mp3, flac, ogg, wav, m4a and aac. you can also drop song files onto the window.").small().color(muted));
             ui.add_space(6.0);
             if ui
                 .checkbox(&mut self.settings.split_artists, "split artists on /")
@@ -159,10 +175,124 @@ impl App {
                 self.settings.pause_fade_ms = pf as u32;
                 self.settings_dirty = true;
             }
-            if ui.add(egui::Slider::new(&mut self.settings.volume_exp, 1.0..=4.0).text("volume curve")).changed() {
+            let curve = ui.add(egui::Slider::new(&mut self.settings.volume_exp, 1.0..=4.0).text("volume curve"));
+            if curve.on_hover_text("higher = finer control at low volume").changed() {
                 self.settings_dirty = true;
             }
-            ui.label(RichText::new("higher = finer control at low volume.").small().color(muted));
+        });
+        ui.add_space(8.0);
+    }
+
+    fn settings_equalizer(&mut self, ui: &mut egui::Ui) {
+        let (muted, text) = (c(self.ui.muted), c(self.ui.text));
+        let accent = self.accent_c();
+        self.section("equalizer").show(ui, |ui| {
+            let mut on = self.settings.eq_on;
+            let mut bands = self.settings.eq_bands;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut on, "on");
+                let name = eq::PRESETS.iter().find(|(_, g)| *g == bands).map(|(n, _)| *n).unwrap_or("custom");
+                egui::ComboBox::from_id_salt("eq_preset").selected_text(name).width(160.0).height(360.0).show_ui(ui, |ui| {
+                    for (n, g) in eq::PRESETS {
+                        if ui.selectable_label(name == n, n).clicked() {
+                            bands = g;
+                            on = true;
+                        }
+                    }
+                });
+                if ui.button("reset").clicked() {
+                    bands = [0.0; eq::BANDS];
+                }
+            });
+
+            let width = ui.available_width().clamp(260.0, 560.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, 210.0), Sense::click_and_drag());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let plot = Rect::from_min_max(rect.min + vec2(46.0, 12.0), rect.max - vec2(22.0, 28.0));
+            let step = plot.width() / (eq::BANDS - 1) as f32;
+            let x = |i: usize| plot.left() + i as f32 * step;
+            let y = |g: f32| plot.center().y - g / eq::RANGE * plot.height() / 2.0;
+            let nearest = |px: f32| ((px - plot.left()) / step).round().clamp(0.0, (eq::BANDS - 1) as f32) as usize;
+
+            // the band under the press stays the one being moved until the button is let go
+            let held_id = ui.make_persistent_id("eq_held");
+            if resp.is_pointer_button_down_on() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let held: Option<usize> = ui.data(|d| d.get_temp(held_id));
+                    let i = held.unwrap_or_else(|| nearest(p.x));
+                    ui.data_mut(|d| d.insert_temp(held_id, i));
+                    let g = (plot.center().y - p.y) / (plot.height() / 2.0) * eq::RANGE;
+                    bands[i] = ((g * 2.0).round() / 2.0).clamp(-eq::RANGE, eq::RANGE);
+                    on = true;
+                }
+            } else {
+                ui.data_mut(|d| d.remove::<usize>(held_id));
+            }
+            if resp.double_clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    bands[nearest(p.x)] = 0.0;
+                }
+            }
+
+            let painter = ui.painter_at(rect);
+            for (g, label) in [(eq::RANGE, "+12dB"), (0.0, "0dB"), (-eq::RANGE, "-12dB")] {
+                painter.line_segment([pos2(plot.left(), y(g)), pos2(plot.right(), y(g))], egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.3)));
+                painter.text(pos2(rect.left(), y(g)), Align2::LEFT_CENTER, label, FontId::proportional(11.0), muted);
+            }
+            for (i, name) in ["60Hz", "150Hz", "400Hz", "1KHz", "2.4KHz", "15KHz"].iter().enumerate() {
+                painter.line_segment([pos2(x(i), plot.top()), pos2(x(i), plot.bottom())], egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.2)));
+                painter.text(pos2(x(i), rect.bottom() - 10.0), Align2::CENTER_CENTER, *name, FontId::proportional(11.0), muted);
+            }
+            // the dots ease over to a new preset on a spring, and follow the mouse directly while dragged
+            let spring_id = held_id.with("spring");
+            let (mut shown, mut speed): ([f32; eq::BANDS], [f32; eq::BANDS]) =
+                ui.data(|d| d.get_temp(spring_id)).unwrap_or((bands, [0.0; eq::BANDS]));
+            let dt = ui.input(|i| i.stable_dt).min(1.0 / 30.0);
+            let mut moving = false;
+            for i in 0..eq::BANDS {
+                const STIFF: f32 = 11.0;
+                let away = bands[i] - shown[i];
+                if resp.is_pointer_button_down_on() || (away.abs() < 0.02 && speed[i].abs() < 0.2) {
+                    shown[i] = bands[i];
+                    speed[i] = 0.0;
+                } else {
+                    speed[i] += (STIFF * STIFF * away - 2.0 * STIFF * speed[i]) * dt;
+                    shown[i] += speed[i] * dt;
+                    moving = true;
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(spring_id, (shown, speed)));
+            if moving {
+                ui.ctx().request_repaint();
+            }
+            let line = if on { accent } else { muted };
+            let points: Vec<egui::Pos2> = (0..eq::BANDS).map(|i| pos2(x(i), y(shown[i]))).collect();
+            // shade under the curve, fading towards the bottom
+            let mut mesh = egui::Mesh::default();
+            for p in &points {
+                mesh.colored_vertex(*p, line.gamma_multiply(0.45));
+                mesh.colored_vertex(pos2(p.x, plot.bottom()), Color32::TRANSPARENT);
+            }
+            for i in 0..eq::BANDS as u32 - 1 {
+                mesh.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
+                mesh.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::line(points.clone(), egui::Stroke::new(2.0_f32, line)));
+            for (i, p) in points.iter().enumerate() {
+                let hot = resp.hover_pos().map(|m| nearest(m.x) == i).unwrap_or(false);
+                painter.circle_filled(*p, if hot { 8.0 } else { 6.0 }, if on { text } else { muted });
+                if hot {
+                    painter.text(*p + vec2(0.0, -14.0), Align2::CENTER_CENTER, format!("{:+}", bands[i]), FontId::proportional(11.0), text);
+                }
+            }
+
+            if on != self.settings.eq_on || bands != self.settings.eq_bands {
+                self.settings.eq_on = on;
+                self.settings.eq_bands = bands;
+                self.settings_dirty = true;
+                ui.ctx().request_repaint();
+            }
         });
         ui.add_space(8.0);
     }
@@ -258,7 +388,6 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("api account:").small().color(muted));
                 ui.hyperlink_to(RichText::new("last.fm/api/account/create").small(), "https://www.last.fm/api/account/create");
-                ui.label(RichText::new("(only needed for scrobbling)").small().color(muted));
             });
             egui::Grid::new("lfm_grid").num_columns(2).show(ui, |ui| {
                 ui.label("api key");
@@ -404,10 +533,10 @@ ui.add_space(6.0);
                 ui.label("activity name");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.discord_name).desired_width(240.0)).changed();
                 ui.end_row();
-                ui.label("line 1");
+                ui.label("line 1").on_hover_text("{title}, {artist} and {album} work here");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.discord_details).desired_width(240.0)).changed();
                 ui.end_row();
-                ui.label("line 2");
+                ui.label("line 2").on_hover_text("{title}, {artist} and {album} work here");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.discord_state).desired_width(240.0)).changed();
                 ui.end_row();
                 ui.label("cover hover text");
@@ -447,11 +576,6 @@ ui.add_space(6.0);
                 self.settings_dirty = true;
                 self.sync_discord();
             }
-            ui.label(
-                RichText::new("{title}, {artist} and {album} work in the text fields.")
-                    .small()
-                    .color(muted),
-            );
         });
         ui.add_space(8.0);
     }
@@ -502,16 +626,12 @@ ui.add_space(6.0);
             if ui.checkbox(&mut split, "separate side panels").changed() {
                 self.set_split(split);
             }
+            ui.checkbox(&mut self.ui.playlist_fade_full, "playlist color fades across the whole window top");
             ui.add_space(6.0);
             if ui.button(RichText::new("customize").strong()).clicked() {
                 self.edit_mode = true;
                 self.view = crate::app::View::Songs;
             }
-            ui.label(
-                RichText::new("restyle the app by clicking any part of it.")
-                    .small()
-                    .color(muted),
-            );
         });
         ui.add_space(8.0);
     }

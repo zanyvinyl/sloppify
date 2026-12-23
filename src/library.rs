@@ -86,6 +86,15 @@ impl Track {
         }
     }
 
+    /// key of the small cover picture. Songs without an album do not share one picture.
+    pub fn art_key(&self) -> String {
+        if self.album.is_empty() {
+            format!("album:{}\u{1f}{}", self.album_key(), self.path)
+        } else {
+            format!("album:{}", self.album_key())
+        }
+    }
+
     pub fn album_key(&self) -> String {
         format!("{}\u{1f}{}", self.shown_album_artist(), self.album)
     }
@@ -227,7 +236,11 @@ pub fn load_cover(path: &str, max: u32) -> Option<([usize; 2], Vec<u8>)> {
     use lofty::picture::PictureType;
     // every embedded picture of every tag is tried (front covers first): the first one is not always
     // readable, and one undecodable picture must not hide the others or the folder image
-    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+    // (the type is read from the content: a file with the wrong extension still has its cover)
+    // relaxed: one broken tag field must not lose the picture
+    let relaxed = lofty::config::ParseOptions::new().parsing_mode(lofty::config::ParsingMode::Relaxed);
+    let tagged = Probe::open(path).ok().and_then(|p| p.options(relaxed).guess_file_type().ok()).and_then(|p| p.read().ok());
+    if let Some(tagged) = tagged {
         let mut pics: Vec<(bool, Vec<u8>)> = Vec::new();
         for tag in tagged.tags() {
             for p in tag.pictures() {
@@ -251,7 +264,25 @@ pub fn load_cover(path: &str, max: u32) -> Option<([usize; 2], Vec<u8>)> {
             }
         }
     }
-    None
+    // songs of another computer: ask it for the picture
+    if !crate::remote::is_remote(path) {
+        // a folder with exactly one picture, whatever it is called
+        let images: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                ["jpg", "jpeg", "png", "webp", "bmp", "gif"].contains(&ext.as_str())
+            })
+            .take(2)
+            .collect();
+        return match images.as_slice() {
+            [one] => std::fs::read(one).ok().and_then(|b| decode_square(&b, max)),
+            _ => None,
+        };
+    }
+    crate::remote::cover(path).and_then(|b| decode_square(&b, max))
 }
 
 pub fn embedded_lyrics(path: &str) -> Option<String> {

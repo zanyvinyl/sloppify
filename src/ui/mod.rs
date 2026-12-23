@@ -3,6 +3,7 @@ mod edit;
 mod fullscreen;
 mod glow;
 mod icons;
+mod lyricmaker;
 mod main_view;
 mod matchwin;
 mod metaedit;
@@ -38,7 +39,7 @@ pub fn thumb(
     placeholder: Color32,
     sense: egui::Sense,
 ) -> egui::Response {
-    let key = format!("album:{}", t.album_key());
+    let key = t.art_key();
     match art.get(&key) {
         Some(tex) => ui.add(egui::Image::new((tex.id(), Vec2::splat(size))).rounding(rounding).sense(sense)),
         None => {
@@ -47,6 +48,29 @@ pub fn thumb(
             ui.painter().rect_filled(rect, rounding, placeholder);
             resp
         }
+    }
+}
+
+const UI_DRAFT: &str = "draft_look.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UiDraft {
+    ui: crate::config::UiProfile,
+}
+
+/// Unfinished work from last time, and what is being kept for next time.
+pub struct Resume {
+    loaded: bool,
+    ui: Option<crate::config::UiProfile>,
+    maker: Option<lyricmaker::MakerDraft>,
+    editing: bool,
+    last: Option<crate::config::UiProfile>,
+    written: std::time::SystemTime,
+}
+
+impl Default for Resume {
+    fn default() -> Self {
+        Resume { loaded: false, ui: None, maker: None, editing: false, last: None, written: std::time::UNIX_EPOCH }
     }
 }
 
@@ -67,6 +91,7 @@ impl App {
         self.sync_cover_colors();
         self.update_glow_color(ctx);
         self.regions.clear();
+        ctx.data_mut(|d| d.remove::<(egui::Rect, f32)>(egui::Id::new(EDGE_FADE)));
         if !self.ui.show_sidebar {
             self.anchor_rects.remove("sidebar");
         }
@@ -86,6 +111,7 @@ impl App {
             self.apply_button_images(ctx);
         } else {
             self.draw_background(ctx);
+            self.draw_playlist_wash(ctx);
             self.draw_stickers(ctx, false);
             self.draw_topbar(ctx);
             self.draw_bar(ctx);
@@ -103,6 +129,7 @@ impl App {
         self.draw_drop_window(ctx);
         self.draw_drag_ghost(ctx);
         self.draw_confirm_delete(ctx);
+        self.draw_resume(ctx);
         self.draw_toast(ctx);
         if self.edit_mode {
             self.draw_edit(ctx);
@@ -133,7 +160,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(fade(egui::Color32::from_rgb(bg.r().saturating_add(14), bg.g().saturating_add(14), bg.b().saturating_add(14))))
-                    .stroke(egui::Stroke::new(1.0, fade(egui::Color32::from_white_alpha(28))))
+                    .stroke(egui::Stroke::new(1.0_f32, fade(egui::Color32::from_white_alpha(28))))
                     .rounding(self.ui.rounding.max(14.0))
                     .inner_margin(egui::Margin::symmetric(16.0, 9.0))
                     .shadow(egui::Shadow { offset: [0.0, 4.0].into(), blur: 14.0, spread: 0.0, color: egui::Color32::from_black_alpha((90.0 * alpha) as u8) })
@@ -214,6 +241,82 @@ impl App {
         self.regions.push((r, rect));
     }
 
+    /// Writes the look being edited, so closing the app in the middle does not lose it.
+    pub fn keep_ui_draft(&mut self, now: bool) {
+        if self.edit_mode {
+            self.resume.editing = true;
+            if now || self.resume.written.elapsed().map_or(true, |t| t.as_secs_f32() > 1.0) {
+                let draft = UiDraft { ui: self.ui_for_save() };
+                if self.resume.last.as_ref() != Some(&draft.ui) {
+                    crate::config::save(UI_DRAFT, &draft);
+                    self.resume.last = Some(draft.ui);
+                }
+                self.resume.written = std::time::SystemTime::now();
+            }
+        } else if self.resume.editing {
+            // "done" was pressed
+            self.resume.editing = false;
+            self.resume.last = None;
+            let _ = std::fs::remove_file(crate::config::dir().join(UI_DRAFT));
+        }
+    }
+
+    /// Asks once after a start whether to carry on with unfinished work.
+    fn draw_resume(&mut self, ctx: &egui::Context) {
+        if !self.resume.loaded {
+            self.resume.loaded = true;
+            self.resume.ui = std::fs::read_to_string(crate::config::dir().join(UI_DRAFT)).ok().and_then(|s| serde_json::from_str::<UiDraft>(&s).ok()).map(|d| d.ui);
+            let m: lyricmaker::MakerDraft = crate::config::load(lyricmaker::MAKER_DRAFT);
+            self.resume.maker = Some(m).filter(|m| !m.song.is_empty());
+        }
+        self.keep_ui_draft(false);
+        // one question at a time: the lyrics first
+        let question = if self.resume.maker.is_some() {
+            "you were making lyrics. continue where you left off?"
+        } else if self.resume.ui.is_some() {
+            "you were customizing the app. continue where you left off?"
+        } else {
+            return;
+        };
+        let (mut yes, mut no) = (false, false);
+        egui::Window::new("welcome back")
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(question);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    yes = ui.button(egui::RichText::new("continue").strong()).clicked();
+                    no = ui.button("no thanks").clicked();
+                });
+            });
+        if !yes && !no {
+            return;
+        }
+        if let Some(d) = self.resume.maker.take() {
+            if yes {
+                self.maker_resume(d);
+            } else {
+                let _ = std::fs::remove_file(crate::config::dir().join(lyricmaker::MAKER_DRAFT));
+            }
+        } else if let Some(look) = self.resume.ui.take() {
+            if yes {
+                self.right_open = look.show_right_panel;
+                self.profile_name = look.name.clone();
+                self.ui = look;
+                self.color_base.clear();
+                self.theme_dirty = true;
+                self.force_panel_width = true;
+                self.view = crate::app::View::Songs;
+                self.edit_mode = true;
+            } else {
+                let _ = std::fs::remove_file(crate::config::dir().join(UI_DRAFT));
+            }
+        }
+    }
+
     fn draw_confirm_delete(&mut self, ctx: &egui::Context) {
         let Some(i) = self.confirm_delete else { return };
         let name = self.playlists.lists.get(i).map(|l| l.name.clone()).unwrap_or_default();
@@ -254,6 +357,7 @@ impl App {
         let ring = [(w, 0.0), (-w, 0.0), (0.0, w), (0.0, -w), (d, d), (-d, d), (d, -d), (-d, -d)];
         let mut ids: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
         ids.push(egui::LayerId::background());
+        let fading: Option<(egui::Rect, f32)> = ctx.data(|d| d.get_temp(egui::Id::new(EDGE_FADE)));
         ctx.graphics_mut(|g| {
             for id in ids {
                 let Some(list) = g.get_mut(id) else { continue };
@@ -261,6 +365,14 @@ impl App {
                 for i in 0..n {
                     list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
                         if let egui::Shape::Text(t) = &cs.shape {
+                            // faded lines get a faded outline and shadow, or they turn dark before they disappear.
+                            // Squared, because the overlapping copies of an outline add up.
+                            // Text that is only dimmed keeps its full outline
+                            let k = match fading {
+                                Some((area, edge)) if area.expand(12.0).contains_rect(cs.clip_rect) => edge_fade(area, edge, t.pos.y + t.galley.size().y / 2.0).powi(2),
+                                _ => 1.0,
+                            };
+                            let (shadow, outline) = (shadow.gamma_multiply(k), outline.gamma_multiply(k));
                             let mut v: Vec<egui::Shape> = Vec::new();
                             if fx.shadow {
                                 let mut s = t.clone();
@@ -286,6 +398,16 @@ impl App {
     }
 }
 
+
+/// Set by a list whose text fades out towards its top and bottom: (its area, height of the fading band).
+/// The text outline and shadow follow that fade.
+pub(super) const EDGE_FADE: &str = "edge_fade";
+
+/// How visible a line at height `y` is inside such a list, 0 to 1.
+pub(super) fn edge_fade(area: egui::Rect, edge: f32, y: f32) -> f32 {
+    let k = ((y - area.top()).min(area.bottom() - y) / edge).clamp(0.0, 1.0);
+    k * k * (3.0 - 2.0 * k)
+}
 
 /// A row whose items (label next to a button, ...) are all centred on one line.
 /// A plain `ui.horizontal` leaves items that were added before a taller one

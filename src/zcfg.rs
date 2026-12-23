@@ -10,7 +10,7 @@ fn assets_of(p: &UiProfile) -> Vec<String> {
     v.push(p.play_image.clone());
     v.push(p.fs.bg_path.clone());
     v.extend(p.icons.values().cloned());
-    v.extend(p.stickers.iter().map(|s| s.path.clone()));
+    v.extend(p.stickers.iter().chain(p.fs.stickers.iter()).map(|s| s.path.clone()));
     v.retain(|s| !s.is_empty() && !s.starts_with('@'));
     v.sort();
     v.dedup();
@@ -31,7 +31,7 @@ fn remap(p: &mut UiProfile, map: &BTreeMap<String, String>) {
     for v in p.icons.values_mut() {
         f(v);
     }
-    for s in p.stickers.iter_mut() {
+    for s in p.stickers.iter_mut().chain(p.fs.stickers.iter_mut()) {
         f(&mut s.path);
     }
 }

@@ -10,6 +10,8 @@ pub enum Kind {
     Audio,
     Profile,
     SaveProfile,
+    SaveTtml,
+    SaveLrc,
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -53,11 +55,14 @@ pub fn applescript(kind: Kind) -> String {
         Kind::Audio => ("choose a song", Some("\"mp3\", \"flac\", \"ogg\", \"wav\", \"m4a\", \"aac\", \"opus\"")),
         Kind::Profile => ("choose a sloppify profile", Some("\"zcfg\"")),
         Kind::SaveProfile => ("save profile", None),
+        Kind::SaveTtml | Kind::SaveLrc => ("save lyrics", None),
         Kind::Folder => ("choose a music folder", None),
     };
     match kind {
         Kind::Folder => format!("POSIX path of (choose folder with prompt \"{title}\")"),
         Kind::SaveProfile => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"profile.zcfg\")"),
+        Kind::SaveTtml => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.ttml\")"),
+        Kind::SaveLrc => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.lrc\")"),
         _ => format!("POSIX path of (choose file with prompt \"{title}\" of type {{{}}})", types.unwrap_or("")),
     }
 }
@@ -89,6 +94,8 @@ pub fn powershell_script(kind: Kind) -> String {
         Kind::Audio => ("choose a song", "Audio|*.mp3;*.flac;*.ogg;*.wav;*.m4a;*.aac;*.opus"),
         Kind::Profile => ("choose a sloppify profile", "Sloppify profiles|*.zcfg"),
         Kind::SaveProfile => ("save profile", "Sloppify profiles|*.zcfg"),
+        Kind::SaveTtml => ("save lyrics", "TTML lyrics|*.ttml"),
+        Kind::SaveLrc => ("save lyrics", "LRC lyrics|*.lrc"),
         Kind::Folder => ("choose a music folder", ""),
     };
     // UTF-8 output keeps paths with accents or other alphabets intact; the invisible top-most form makes the dialog appear in front
@@ -104,6 +111,14 @@ if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.SelectedPath}}"
 $d.FileName='profile.zcfg';$d.DefaultExt='zcfg';$d.OverwritePrompt=$true;\
 if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
         ),
+        Kind::SaveTtml | Kind::SaveLrc => {
+            let ext = if matches!(kind, Kind::SaveTtml) { "ttml" } else { "lrc" };
+            format!(
+                "$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='{title}';$d.Filter='{filter}';\
+$d.FileName='lyrics.{ext}';$d.DefaultExt='{ext}';$d.OverwritePrompt=$true;\
+if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
+            )
+        }
         _ => format!(
             "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Title='{title}';$d.Filter='{filter}|All files|*.*';\
 if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
@@ -173,6 +188,18 @@ fn pick_unix(kind: Kind) -> Result<Option<String>, String> {
             vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/profile.zcfg")],
             vec!["--getsavefilename".into(), format!("{home}/profile.zcfg")],
             "*.zcfg|sloppify profiles",
+        ),
+        Kind::SaveTtml => (
+            "save lyrics",
+            vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/lyrics.ttml")],
+            vec!["--getsavefilename".into(), format!("{home}/lyrics.ttml")],
+            "*.ttml|TTML lyrics",
+        ),
+        Kind::SaveLrc => (
+            "save lyrics",
+            vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/lyrics.lrc")],
+            vec!["--getsavefilename".into(), format!("{home}/lyrics.lrc")],
+            "*.lrc|LRC lyrics",
         ),
     };
     let mut zen = vec!["--file-selection".to_string(), format!("--title={title}")];

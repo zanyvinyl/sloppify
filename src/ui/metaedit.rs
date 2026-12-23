@@ -367,6 +367,7 @@ impl App {
                     a.art.remove(&k);
                     a.art_pending.remove(&k);
                 }
+                a.retry_missing_art();
                 if let Some(cur) = a.queue.current.clone() {
                     if paths.contains(&cur.path) {
                         if let Some(&i) = a.by_path.get(&cur.path) {

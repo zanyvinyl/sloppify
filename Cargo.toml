@@ -18,7 +18,7 @@ ureq = { version = "2", features = ["json"] }
 md5 = "0.7"
 dirs = "5"
 rand = "0.8"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 souvlaki = "0.7"
 ab_glyph = "0.2"
 

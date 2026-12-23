@@ -4,8 +4,10 @@
 use crate::library::Track;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -29,6 +31,50 @@ fn base(url: &str) -> String {
     }
 }
 
+/// set when the connected server is too old to send cover pictures
+pub static NO_COVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// cache path -> stream url of every server song, and the password (so covers can be asked for from any thread)
+static SOURCES: Mutex<Option<(HashMap<String, String>, String)>> = Mutex::new(None);
+
+pub fn set_sources(list: &[RemoteTrack], password: &str) {
+    if let Ok(mut s) = SOURCES.lock() {
+        *s = Some((list.iter().map(|r| (r.track.path.clone(), r.url.clone())).collect(), password.to_string()));
+    }
+}
+
+pub fn is_remote(path: &str) -> bool {
+    SOURCES.lock().ok().map_or(false, |s| s.as_ref().map_or(false, |(m, _)| m.contains_key(path)))
+}
+
+/// the cover picture of a server song (kept on disk after the first time)
+pub fn cover(path: &str) -> Option<Vec<u8>> {
+    let (url, password) = {
+        let s = SOURCES.lock().ok()?;
+        let (map, pw) = s.as_ref()?;
+        (map.get(path)?.replace("/api/stream/", "/api/cover/"), pw.clone())
+    };
+    let file = cache_dir().join(format!("{:x}.cover", md5::compute(path.as_bytes())));
+    if let Ok(b) = std::fs::read(&file) {
+        return Some(b);
+    }
+    let r = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .build()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {password}"))
+        .timeout(Duration::from_secs(15))
+        .call()
+        .ok()?;
+    let mut b = Vec::new();
+    r.into_reader().take(16 << 20).read_to_end(&mut b).ok()?;
+    if b.is_empty() {
+        return None;
+    }
+    let _ = std::fs::write(&file, &b);
+    Some(b)
+}
+
 /// asks the server for its song list
 pub fn sync(url: &str, password: &str) -> Result<Vec<RemoteTrack>, String> {
     let base = base(url);
@@ -44,6 +90,17 @@ pub fn sync(url: &str, password: &str) -> Result<Vec<RemoteTrack>, String> {
             e => format!("cannot reach the server ({e})"),
         })?;
     let v: Value = r.into_json().map_err(|e| e.to_string())?;
+    // a server that knows about covers answers "no cover" for a song that does not exist
+    let probe = ureq::get(&format!("{base}/api/cover/probe"))
+        .set("Authorization", &format!("Bearer {password}"))
+        .timeout(Duration::from_secs(5))
+        .call();
+    if let Err(ureq::Error::Status(_, resp)) = probe {
+        let old = resp.into_string().map(|b| b != "no cover").unwrap_or(false);
+        NO_COVERS.store(old, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        NO_COVERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let arr = v.as_array().ok_or("the server sent something unexpected")?;
     let dir = cache_dir();
     let tag = format!("{:x}", md5::compute(base.as_bytes()));

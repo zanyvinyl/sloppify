@@ -12,6 +12,7 @@ mod coverfind;
 mod dialog;
 mod discord;
 mod engine;
+mod eq;
 mod gfx;
 mod lastfm;
 mod library;
@@ -21,6 +22,7 @@ mod playlists;
 mod queue;
 mod sys;
 mod theme;
+mod ytmeta;
 mod ui;
 mod zcfg;
 
