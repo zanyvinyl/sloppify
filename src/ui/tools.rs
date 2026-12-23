@@ -82,15 +82,12 @@ fn fmt_secs(s: f32) -> String {
 impl App {
     pub fn tools_view(&mut self, ui: &mut egui::Ui) {
         let (muted, accent, surface) = (c(self.ui.muted), self.accent_c(), c(self.ui.surface));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("tools").heading().strong());
-            if self.tools.tool != 0 {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("back").clicked() {
-                        self.tools.tool = 0;
-                    }
-                });
+        super::centered_row(ui, |ui| {
+            // back sits where the eye starts, not at the far side of a wide window
+            if self.tools.tool != 0 && ui.button("back").clicked() {
+                self.tools.tool = 0;
             }
+            ui.label(RichText::new("tools").heading().strong());
         });
         ui.add_space(8.0);
         match self.tools.tool {
@@ -129,7 +126,8 @@ impl App {
         let folder = self.settings.music_dirs.first().cloned();
         let running = self.tools.yt.running.load(Ordering::Relaxed);
         ui.label(RichText::new("link or search").color(muted));
-        ui.add(egui::TextEdit::singleline(&mut self.tools.yt.query).hint_text("https://youtube.com/watch?v=... or a song name").desired_width(420.0));
+        let field = ui.add(egui::TextEdit::singleline(&mut self.tools.yt.query).hint_text("https://youtube.com/watch?v=... or a song name").desired_width(420.0));
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             ui.label("format");
             egui::ComboBox::from_id_salt("yt_format").selected_text(YT_FORMATS[self.tools.yt.format]).show_ui(ui, |ui| {
@@ -144,7 +142,7 @@ impl App {
             None => ui.label(RichText::new("add a music folder in settings first").small().color(muted)),
         };
         let can = !running && folder.is_some() && !self.tools.yt.query.trim().is_empty();
-        if ui.add_enabled(can, egui::Button::new(if running { "downloading..." } else { "download" })).clicked() {
+        if ui.add_enabled(can, egui::Button::new(if running { "downloading..." } else { "download" })).clicked() || (entered && can) {
             self.youtube_start(folder.unwrap_or_default());
         }
         ui.add_space(6.0);

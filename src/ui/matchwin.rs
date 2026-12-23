@@ -20,15 +20,15 @@ impl App {
                 ui.label(egui::RichText::new(&w.path).small());
                 ui.add_space(6.0);
                 egui::Grid::new("match_grid").num_columns(2).show(ui, |ui| {
-                    ui.label("artist");
-                    ui.text_edit_singleline(&mut w.artist);
-                    ui.end_row();
-                    ui.label("title");
-                    ui.text_edit_singleline(&mut w.title);
-                    ui.end_row();
-                    ui.label("album");
-                    ui.text_edit_singleline(&mut w.album);
-                    ui.end_row();
+                    for (label, field) in [("artist", &mut w.artist), ("title", &mut w.title), ("album", &mut w.album)] {
+                        ui.label(label);
+                        let r = ui.text_edit_singleline(field);
+                        // enter searches, like in other search boxes
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !w.searching {
+                            search = true;
+                        }
+                        ui.end_row();
+                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -38,10 +38,10 @@ impl App {
                     {
                         search = true;
                     }
-                    if ui.button("use these").clicked() {
+                    if ui.button("save").clicked() {
                         save = true;
                     }
-                    if ui.button("clear override").clicked() {
+                    if ui.add_enabled(self.matches.contains_key(&w.path), egui::Button::new("clear override")).clicked() {
                         clear = true;
                     }
                 });

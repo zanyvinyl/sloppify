@@ -268,6 +268,10 @@ pub struct App {
     pub last_save: Instant,
     pub last_session_save: Instant,
     pub force_panel_width: bool,
+    /// `force_panel_width` as it was when this frame started
+    pub panel_width_forced: bool,
+    /// the volume to go back to after muting
+    pub unmute_volume: f32,
     pub fonts: Vec<(String, String)>,
     pub font_filter: String,
     pub applied_font: String,
@@ -573,6 +577,8 @@ impl App {
             last_save: Instant::now(),
             last_session_save: Instant::now(),
             force_panel_width: true,
+            panel_width_forced: false,
+            unmute_volume: 0.0,
             fonts: vec![],
             font_filter: String::new(),
             applied_font: String::new(),
@@ -2577,8 +2583,11 @@ impl App {
         let (f11, esc) = ctx.input(|i| (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape)));
         if f11 {
             self.set_fs(!self.fs_open);
-        } else if esc && self.fs_open {
-            self.set_fs(false);
+        } else if esc {
+            // Escape closes the window on top first, then fullscreen
+            if !self.close_dialog() && self.fs_open {
+                self.set_fs(false);
+            }
         }
         let (space, next, prev, up, down) = ctx.input(|i| {
             (
@@ -2605,6 +2614,21 @@ impl App {
         if down {
             self.set_volume(vol - 0.05);
         }
+    }
+
+    /// Closes one open pop-up window, like its "cancel" would. False when there was none.
+    fn close_dialog(&mut self) -> bool {
+        if self.confirm_delete.take().is_some() || self.share.take().is_some() || self.song_info.take().is_some() {
+            return true;
+        }
+        if self.match_win.take().is_some() || self.meta_win.take().is_some() {
+            return true;
+        }
+        if !self.dropped.is_empty() {
+            self.dropped.clear();
+            return true;
+        }
+        false
     }
 
     fn handle_drops(&mut self, ctx: &egui::Context) {

@@ -8,15 +8,22 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Se
 /// A settings section on its own rounded card.
 struct Card {
     title: String,
+    open: bool,
     fill: egui::Color32,
     rounding: f32,
 }
 
 impl Card {
+    /// folded up until clicked
+    fn closed(mut self) -> Self {
+        self.open = false;
+        self
+    }
+
     fn show(self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::none().fill(self.fill).rounding(self.rounding).inner_margin(egui::Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
             ui.set_width((ui.available_width()).min(600.0));
-            egui::CollapsingHeader::new(RichText::new(self.title).strong().size(16.0)).default_open(true).show_unindented(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new(self.title).strong().size(16.0)).default_open(self.open).show_unindented(ui, |ui| {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 add(ui);
@@ -39,20 +46,21 @@ impl App {
         ui.label(RichText::new("settings").heading().strong());
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            self.settings_identity(ui);
+            // what gets changed often first, one-time setup further down
             self.settings_library(ui);
             self.settings_playback(ui);
             self.settings_equalizer(ui);
+            self.settings_profiles(ui);
+            self.settings_identity(ui);
+            self.settings_lyrics_discord(ui);
             self.settings_lastfm(ui);
             self.settings_server(ui);
-            self.settings_lyrics_discord(ui);
-            self.settings_profiles(ui);
             self.settings_help(ui);
         });
     }
 
     fn section(&self, title: &str) -> Card {
-        Card { title: title.to_string(), fill: c(self.ui.surface).gamma_multiply(0.45), rounding: self.ui.rounding.min(14.0) }
+        Card { title: title.to_string(), open: true, fill: c(self.ui.surface).gamma_multiply(0.45), rounding: self.ui.rounding.min(14.0) }
     }
 
     fn settings_identity(&mut self, ui: &mut egui::Ui) {
@@ -121,7 +129,7 @@ impl App {
                 if ui.add_enabled(!self.scanning, egui::Button::new("rescan library")).clicked() {
                     self.rescan();
                 }
-                ui.label(RichText::new(format!("{} tracks", self.library.len())).color(muted));
+                ui.label(RichText::new(super::count(self.library.len(), "song")).color(muted));
             });
             ui.add_space(6.0);
             if ui
@@ -153,9 +161,6 @@ impl App {
             if ui.checkbox(&mut self.settings.gapless, "gapless playback").changed() {
                 self.settings_dirty = true;
             }
-            if ui.checkbox(&mut self.settings.resume_session, "resume where I left off").changed() {
-                self.settings_dirty = true;
-            }
             if ui.checkbox(&mut self.settings.group_seamless, "no gap inside groups").changed() {
                 self.settings_dirty = true;
             }
@@ -176,6 +181,9 @@ impl App {
             }
             let curve = ui.add(egui::Slider::new(&mut self.settings.volume_exp, 1.0..=4.0).text("volume curve"));
             if curve.on_hover_text("higher = finer control at low volume").changed() {
+                self.settings_dirty = true;
+            }
+            if ui.checkbox(&mut self.settings.resume_session, "resume where you left off").changed() {
                 self.settings_dirty = true;
             }
         });
@@ -376,7 +384,7 @@ impl App {
                     self.clear_remote();
                 }
             });
-            ui.label(RichText::new(format!("{} remote songs", self.remote.len())).small().color(muted));
+            ui.label(RichText::new(super::count(self.remote.len(), "remote song")).small().color(muted));
         });
         ui.add_space(8.0);
     }
@@ -469,7 +477,7 @@ impl App {
                 .small()
                 .color(muted),
             );
-                        if ui.button("test web lookup").on_hover_text("checks that songs can be matched without an api key").clicked() {
+            if ui.button("test web lookup").on_hover_text("checks that songs can be matched without an api key").clicked() {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
                     let r = crate::lfmweb::track_info_why("Daft Punk", "Get Lucky");
@@ -479,7 +487,7 @@ impl App {
                     });
                 });
             }
-ui.add_space(6.0);
+            ui.add_space(6.0);
             ui.label(RichText::new("profile picture").strong());
             let mut mode = self.settings.avatar_mode;
             let before = mode;
@@ -635,22 +643,21 @@ ui.add_space(6.0);
 
     fn settings_help(&mut self, ui: &mut egui::Ui) {
         let muted = c(self.ui.muted);
-        egui::CollapsingHeader::new(RichText::new("shortcuts").strong().size(16.0))
-            .default_open(false)
-            .show(ui, |ui| {
-                for line in [
-                    "space: play / pause",
-                    "ctrl + left / right: previous / next",
-                    "ctrl + up / down, or scroll over the volume slider: volume",
-                    "click, ctrl+click, shift+click: select songs. drag to a playlist or the queue",
-                    "double click a row: play from there",
-                    "right click a row: more actions",
-                    "click a synced lyric line: seek to it",
-                    "F11: fullscreen (esc leaves)",
-                    "media keys and playerctl work through mpris",
-                ] {
-                    ui.label(RichText::new(line).color(muted));
-                }
-            });
+        self.section("shortcuts").closed().show(ui, |ui| {
+            for line in [
+                "space: play / pause",
+                "ctrl + left / right: previous / next",
+                "ctrl + up / down, or scroll over the volume slider: volume",
+                "click, ctrl+click, shift+click: select songs. drag to a playlist or the queue",
+                "double click a row: play from there",
+                "right click a row: more actions",
+                "click a synced lyric line: seek to it",
+                "F11: fullscreen (esc leaves)",
+                "esc: close the window on top, or cancel a panel drag",
+                "media keys and playerctl work through mpris",
+            ] {
+                ui.label(RichText::new(line).color(muted));
+            }
+        });
     }
 }

@@ -1,3 +1,4 @@
+use super::dock::{Arrangement, DockTo};
 use super::thumb;
 use crate::app::{fmt_time, Act, App, ArtJob, DragRows, PanelDrag, QDrag, Region, RightTab};
 use crate::library::Track;
@@ -34,16 +35,27 @@ fn mini_button(ui: &mut egui::Ui, kind: &str, muted: Color32, text: Color32, sur
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Where a dragged panel can be put.
-#[derive(Clone, Copy)]
-pub enum DockTo {
-    Left,
-    Right,
-    Below(usize),
-    Unstack,
+/// What a drop square shows: the whole window or a panel, with the part that would be taken filled in.
+fn drop_icon(p: &egui::Painter, rect: Rect, to: DockTo, col: Color32) {
+    let frame = Rect::from_center_size(rect.center(), vec2(rect.width() * 0.56, rect.height() * 0.5));
+    let (w, h) = (frame.width(), frame.height());
+    let fill = match to {
+        DockTo::Left => Rect::from_min_size(frame.min, vec2(w * 0.34, h)),
+        DockTo::Right => Rect::from_min_max(egui::pos2(frame.right() - w * 0.34, frame.top()), frame.max),
+        DockTo::Above(_) => Rect::from_min_size(frame.min, vec2(w, h * 0.45)),
+        DockTo::Below(_) => Rect::from_min_max(egui::pos2(frame.left(), frame.bottom() - h * 0.45), frame.max),
+        DockTo::Beside(_, true) => Rect::from_min_size(frame.min, vec2(w * 0.45, h)),
+        DockTo::Beside(_, false) => Rect::from_min_max(egui::pos2(frame.right() - w * 0.45, frame.top()), frame.max),
+        DockTo::Unstack => frame,
+    };
+    p.rect_filled(fill, 1.5, col);
+    p.rect_stroke(frame, 2.0, egui::Stroke::new(1.2_f32, col));
 }
 
 struct QCtx<'a> {
+    art_color: &'a HashMap<String, [u8; 3]>,
+    dynamic: bool,
+    accent: Color32,
     art: &'a HashMap<String, egui::TextureHandle>,
     pending: &'a mut HashSet<String>,
     tx: &'a Sender<ArtJob>,
@@ -63,6 +75,8 @@ struct QOut {
     remove: Option<(bool, usize)>,
     play_next: Option<(bool, usize)>,
     like: Option<String>,
+    tags: Option<String>,
+    find_match: Option<String>,
     info: Option<String>,
     share: Option<String>,
     add_pl: Option<(usize, String)>,
@@ -102,12 +116,12 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
     let ctx = ui.ctx().clone();
     let payload = egui::DragAndDrop::payload::<QDrag>(&ctx);
     let being_dragged = payload.as_ref().map(|d| d.user == user && i >= d.idx && i < d.idx + d.count).unwrap_or(false);
-    let hovered = resp.hovered() && payload.is_none();
+    // (the pointer position, so that moving onto the remove button does not end the hover)
+    let hovered = payload.is_none() && ui.rect_contains_pointer(rect);
     let group = q.queue.group_id(&t.path);
 
-    if hovered {
-        ui.painter().rect_filled(rect, q.rounding.min(6.0), q.surface.gamma_multiply(0.6));
-    }
+    let own = if q.dynamic { q.art_color.get(&t.art_key()).map(|col| c(*col)) } else { None };
+    super::sidebar::fade_highlight(ui, rect, own.unwrap_or(q.accent), id, false, hovered);
     if let Some(g) = group {
         let col: Color32 = super::group_color(q.flags, &q.queue.groups, g);
         let same = |k: usize| list.get(k).map(|t| q.queue.group_id(&t.path) == Some(g)).unwrap_or(false);
@@ -154,7 +168,7 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
         out.jump = Some((user, i));
     }
     resp.context_menu(|ui| {
-        if ui.button("play now").clicked() {
+        if ui.button("play").clicked() {
             out.jump = Some((user, i));
             ui.close_menu();
         }
@@ -195,30 +209,20 @@ fn queue_row(ui: &mut egui::Ui, q: &mut QCtx, list: &[&Track], user: bool, i: us
             out.share = Some(t.path.clone());
             ui.close_menu();
         }
+        if ui.button("edit tags...").clicked() {
+            out.tags = Some(t.path.clone());
+            ui.close_menu();
+        }
+        if ui.button("match on last.fm...").clicked() {
+            out.find_match = Some(t.path.clone());
+            ui.close_menu();
+        }
+        ui.separator();
         if ui.button("remove from queue").clicked() {
             out.remove = Some((user, i));
             ui.close_menu();
         }
     });
-
-    // the floating label that follows the pointer while dragging
-    if let Some(d) = &payload {
-        if d.user == user && d.idx == i {
-            if let Some(p) = ctx.pointer_latest_pos() {
-                let label = if d.count > 1 { format!("{} (+{} more)", t.title, d.count - 1) } else { t.title.clone() };
-                egui::Area::new(egui::Id::new("queue_drag_ghost"))
-                    .order(egui::Order::Tooltip)
-                    .fixed_pos(p + vec2(14.0, 10.0))
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(RichText::new(label).strong());
-                        });
-                    });
-                ctx.request_repaint();
-            }
-        }
-    }
 }
 
 /// A box that accepts songs dragged from the song list (and queue rows) and puts them at `at`.
@@ -455,8 +459,10 @@ impl App {
 
     pub fn draw_right(&mut self, ctx: &egui::Context) {
         if self.ui.split_panels {
-            for i in 0..3 {
-                if self.open_panels[i] && self.is_column_root(i) {
+            let a = self.arrangement();
+            for i in a.ordered() {
+                // (asked again each time: a column's menu may have just moved a panel)
+                if self.open_panels[i] && self.arrangement().is_root(i) {
                     self.draw_column(ctx, i);
                 }
             }
@@ -474,7 +480,7 @@ impl App {
             egui::SidePanel::right("right_panel")
         };
         let w = self.ui.right_panel_width;
-        let panel = if self.force_panel_width {
+        let panel = if self.panel_width_forced {
             panel.exact_width(w)
         } else {
             panel.resizable(true).default_width(w).width_range(130.0..=700.0)
@@ -482,16 +488,16 @@ impl App {
         let out = panel.frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (label, tab) in [("queue", RightTab::Queue), ("lyrics", RightTab::Lyrics), ("info", RightTab::Info)] {
-                    let r = ui.selectable_label(self.right_tab == tab, label);
+                    // (click_and_drag waits for the pointer to move, so a plain click is never taken as a drag)
+                    let r = ui.selectable_label(self.right_tab == tab, label).interact(Sense::click_and_drag());
                     if r.clicked() {
                         self.right_tab = tab;
                     }
                     // drag a tab out to make it its own panel
-                    let d = ui.interact(r.rect, r.id.with("tabdrag"), Sense::drag());
-                    if d.drag_started() {
-                        d.dnd_set_drag_payload(PanelDrag(Self::tab_index(tab)));
+                    if r.drag_started() {
+                        r.dnd_set_drag_payload(PanelDrag(Self::tab_index(tab)));
                     }
-                    d.on_hover_text("drag out to open as a separate panel");
+                    r.on_hover_text("drag out to open as a separate panel");
                 }
             });
             self.mark_divider(ui);
@@ -502,7 +508,7 @@ impl App {
                 RightTab::Info => self.info_tab(ui),
             }
         });
-        if !self.force_panel_width {
+        if !self.panel_width_forced && !self.force_panel_width {
             let nw = out.response.rect.width();
             if (nw - w).abs() > 1.0 {
                 self.ui.right_panel_width = nw;
@@ -511,67 +517,75 @@ impl App {
         self.reg(Region::RightPanel, out.response.rect);
     }
 
-    /// A panel is the top of a column unless it is stacked below another open panel.
-    pub fn is_column_root(&self, i: usize) -> bool {
-        let b = self.ui.panel_below[i];
-        b < 0 || b as usize >= 3 || !self.open_panels[b as usize] || b as usize == i
+    fn arrangement(&self) -> Arrangement {
+        Arrangement { open: self.open_panels, left: self.ui.panel_sides, below: self.ui.panel_below, order: self.ui.panel_order }
     }
 
-    /// The panels shown in the column that starts with `root`, top to bottom.
-    fn column_members(&self, root: usize) -> Vec<usize> {
-        let mut members = vec![root];
-        let mut idx = 0;
-        while idx < members.len() {
-            let k = members[idx] as i8;
-            for j in 0..3 {
-                if self.open_panels[j] && self.ui.panel_below[j] == k && !members.contains(&j) {
-                    members.push(j);
-                }
-            }
-            idx += 1;
-        }
-        members
-    }
-
-    /// Would stacking `i` below `target` make a loop (target is already below i)?
-    pub fn stack_would_loop(&self, i: usize, target: usize) -> bool {
-        let mut cur = target as i8;
-        for _ in 0..4 {
-            if cur < 0 {
-                return false;
-            }
-            if cur as usize == i {
-                return true;
-            }
-            cur = self.ui.panel_below[cur as usize];
-        }
-        true
-    }
-
-    /// Moves a panel (or tab) somewhere else. `Below` stacks it under another panel.
-    pub fn dock_panel(&mut self, i: usize, to: DockTo) {
+    /// The layout a move starts from. In the tabbed panel that is what splitting it gives:
+    /// the tab being looked at, alone where the tabbed panel is.
+    fn arrangement_to_move(&self) -> Arrangement {
+        let mut a = self.arrangement();
         if !self.ui.split_panels {
-            // dragging a tab out of the combined panel switches to separate panels
+            let cur = Self::tab_index(self.right_tab);
+            a.open = [false; 3];
+            a.open[cur] = self.right_open;
+            a.left[cur] = self.ui.sidebar_right;
+            a.below[cur] = -1;
+        }
+        a
+    }
+
+    fn panel_width(&mut self, i: usize) -> &mut f32 {
+        match i {
+            0 => &mut self.ui.queue_width,
+            1 => &mut self.ui.lyrics_width,
+            _ => &mut self.ui.info_width,
+        }
+    }
+
+    /// Puts the whole column `i` is in on one side of the window.
+    pub(super) fn set_column_side(&mut self, i: usize, left: bool) {
+        let a = self.arrangement();
+        let column = if a.open[i] { a.members(a.root_of(i)) } else { vec![i] };
+        for k in column {
+            self.ui.panel_sides[k] = left;
+        }
+    }
+
+    /// Moves a panel (or tab) somewhere else.
+    fn dock_panel(&mut self, i: usize, to: DockTo) {
+        let mut a = self.arrangement_to_move();
+        if !self.ui.split_panels {
+            // dragging a tab out of the combined panel switches to separate panels;
+            // the panel that stays keeps the width the combined one had
+            let cur = Self::tab_index(self.right_tab);
+            if self.right_open {
+                *self.panel_width(cur) = self.ui.right_panel_width;
+            }
             self.set_split(true);
         }
-        self.open_panels[i] = true;
-        match to {
-            DockTo::Left => {
-                self.ui.panel_sides[i] = true;
-                self.ui.panel_below[i] = -1;
+        a.open[i] = true;
+        // a column keeps its width when the panel at the top of it changes
+        let root = a.root_of(i);
+        let next = a.members(root).into_iter().find(|&k| k != i);
+        let old_width = *self.panel_width(root);
+        if root == i {
+            if let Some(n) = next {
+                *self.panel_width(n) = old_width;
             }
-            DockTo::Right => {
-                self.ui.panel_sides[i] = false;
-                self.ui.panel_below[i] = -1;
-            }
-            DockTo::Below(t) => {
-                if t != i && self.open_panels[t] && !self.stack_would_loop(i, t) {
-                    self.ui.panel_below[i] = t as i8;
-                    self.ui.panel_sides[i] = self.ui.panel_sides[t];
-                }
-            }
-            DockTo::Unstack => self.ui.panel_below[i] = -1,
         }
+        let target_root = match to {
+            DockTo::Above(t) if a.open[t] => Some(a.root_of(t)),
+            _ => None,
+        };
+        a.dock(i, to);
+        if let Some(t) = target_root.filter(|&t| t != i && a.root_of(t) == i) {
+            *self.panel_width(i) = *self.panel_width(t);
+        }
+        self.open_panels = a.open;
+        self.ui.panel_sides = a.left;
+        self.ui.panel_below = a.below;
+        self.ui.panel_order = a.order;
         self.theme_dirty = true;
         self.force_panel_width = true;
     }
@@ -585,7 +599,7 @@ impl App {
             let btn_w = 24.0;
             let title_w = (ui.available_width() - btn_w * 2.0 - ui.spacing().item_spacing.x * 2.0).max(20.0);
             // the whole title area is a handle: drag it to move the panel somewhere else
-            let (rect, r) = ui.allocate_exact_size(vec2(title_w, 24.0), Sense::drag());
+            let (rect, r) = ui.allocate_exact_size(vec2(title_w, 24.0), Sense::click_and_drag());
             if r.drag_started() {
                 r.dnd_set_drag_payload(PanelDrag(i));
             }
@@ -617,23 +631,22 @@ impl App {
             egui::popup::popup_below_widget(ui, pid, &more, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                 ui.set_min_width(190.0);
                 let mut done = false;
-                if ui.button("dock on the left").clicked() {
-                    self.dock_panel(i, DockTo::Left);
-                    done = true;
+                // only the moves that would change something
+                let now = self.arrangement();
+                let names = ["queue", "lyrics", "info"];
+                let mut moves = vec![(DockTo::Left, "move to the left edge".to_string()), (DockTo::Right, "move to the right edge".to_string())];
+                for t in (0..3).filter(|&t| t != i && self.open_panels[t]) {
+                    moves.push((DockTo::Above(t), format!("place above {}", names[t])));
+                    moves.push((DockTo::Below(t), format!("place below {}", names[t])));
                 }
-                if ui.button("dock on the right").clicked() {
-                    self.dock_panel(i, DockTo::Right);
-                    done = true;
+                if now.members(now.root_of(i)).len() > 1 {
+                    moves.push((DockTo::Unstack, "put in its own column".to_string()));
                 }
-                for (t, name) in ["queue", "lyrics", "info"].iter().enumerate() {
-                    if t != i && self.open_panels[t] && !self.stack_would_loop(i, t) && ui.button(format!("place below {name}")).clicked() {
-                        self.dock_panel(i, DockTo::Below(t));
+                for (to, label) in moves {
+                    if now.changes(i, to) && ui.button(label).clicked() {
+                        self.dock_panel(i, to);
                         done = true;
                     }
-                }
-                if self.ui.panel_below[i] >= 0 && ui.button("put in its own column").clicked() {
-                    self.dock_panel(i, DockTo::Unstack);
-                    done = true;
                 }
                 ui.separator();
                 if ui.button("merge into one tabbed panel").clicked() {
@@ -654,14 +667,14 @@ impl App {
     fn draw_column(&mut self, ctx: &egui::Context, root: usize) {
         let ids = ["queue_panel", "lyrics_panel", "info_panel"];
         let regions = [Region::QueuePanel, Region::LyricsPanel, Region::InfoPanel];
-        let members = self.column_members(root);
+        let members = self.arrangement().members(root);
         let frame = egui::Frame::none()
             .fill(self.panel_fill(self.ui.panel))
             .inner_margin(egui::Margin::same(12.0));
         let left = self.ui.panel_sides[root];
         let panel = if left { egui::SidePanel::left(ids[root]) } else { egui::SidePanel::right(ids[root]) };
         let w = [self.ui.queue_width, self.ui.lyrics_width, self.ui.info_width][root];
-        let panel = if self.force_panel_width {
+        let panel = if self.panel_width_forced {
             panel.exact_width(w)
         } else {
             panel.resizable(true).default_width(w).width_range(130.0..=700.0)
@@ -679,6 +692,7 @@ impl App {
                     vec2(ui.available_width(), h),
                     egui::Layout::top_down(Align::Min),
                     |ui| {
+                        ui.set_min_size(vec2(ui.available_width(), h));
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                         self.panel_header(ui, k);
                         self.mark_divider(ui);
@@ -712,7 +726,7 @@ impl App {
                 }
             }
         });
-        if !self.force_panel_width {
+        if !self.panel_width_forced && !self.force_panel_width {
             let nw = out.response.rect.width();
             if (nw - w).abs() > 1.0 {
                 match root {
@@ -724,79 +738,192 @@ impl App {
         }
     }
 
-    /// Shown while a panel or tab is being dragged: where it can be dropped.
+    /// Shown while a panel or tab is being dragged: squares to drop it on, and a preview of where it lands.
     pub fn panel_drop_overlay(&mut self, ctx: &egui::Context) {
         let Some(PanelDrag(i)) = egui::DragAndDrop::payload::<PanelDrag>(ctx).map(|p| *p) else { return };
+        if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            egui::DragAndDrop::clear_payload(ctx);
+            return;
+        }
+        let split = self.ui.split_panels;
+        let names = ["queue", "lyrics", "info"];
         let screen = ctx.screen_rect();
         let top = self.anchor_rects.get("top_bar").map(|r| r.bottom()).unwrap_or(screen.top());
         let bottom = self.anchor_rects.get("player_bar").map(|r| r.top()).unwrap_or(screen.bottom());
-        let strip = 90.0;
-        // a side the panel already has a column on is not offered: dropping there would do nothing
-        let already = |left: bool| self.ui.split_panels && self.open_panels[i] && self.ui.panel_below[i] < 0 && self.ui.panel_sides[i] == left;
-        let mut zones: Vec<(Rect, String, DockTo)> = Vec::new();
-        if !already(true) {
-            zones.push((Rect::from_min_max(egui::pos2(screen.left(), top), egui::pos2(screen.left() + strip, bottom)), "dock left".into(), DockTo::Left));
-        }
-        if !already(false) {
-            zones.push((Rect::from_min_max(egui::pos2(screen.right() - strip, top), egui::pos2(screen.right(), bottom)), "dock right".into(), DockTo::Right));
-        }
-        // the "below" zones never overlap the side strips
-        let middle = Rect::from_min_max(egui::pos2(screen.left() + strip + 4.0, top), egui::pos2(screen.right() - strip - 4.0, bottom));
-        let names = ["queue", "lyrics", "info"];
-        let names_panels = ["queue_panel", "lyrics_panel", "info_panel"];
-        if self.ui.split_panels {
-            for t in 0..3 {
-                if t != i && self.open_panels[t] && self.ui.panel_below[i] != t as i8 && !self.stack_would_loop(i, t) {
-                    if let Some(r) = self.anchor_rects.get(names_panels[t]) {
-                        let lower = Rect::from_min_max(egui::pos2(r.left(), r.center().y), r.max);
-                        zones.push((lower.intersect(middle), format!("below {}", names[t]), DockTo::Below(t)));
+        let mid = (top + bottom) / 2.0;
+
+        let mut now = self.arrangement_to_move();
+        now.open[i] = true;
+        let cur = Self::tab_index(self.right_tab);
+        // moves that would leave the window as it is are not offered
+        let offered = |to: DockTo| {
+            if split {
+                now.changes(i, to)
+            } else {
+                // any move splits the tabbed panel; the tab in view has nowhere new to go on its own side
+                i != cur || to != if self.ui.sidebar_right { DockTo::Left } else { DockTo::Right }
+            }
+        };
+
+        // the panels it can be put next to: (number, area)
+        let mut targets: Vec<(usize, Rect)> = Vec::new();
+        let mut own: Option<Rect> = None;
+        if split {
+            for (t, n) in ["queue_panel", "lyrics_panel", "info_panel"].iter().enumerate() {
+                if let Some(r) = self.anchor_rects.get(*n).filter(|_| self.open_panels[t]) {
+                    // the stored area is inside the panel's margin
+                    let r = r.expand2(vec2(12.0, 4.0));
+                    if t == i {
+                        own = Some(r);
+                    } else {
+                        targets.push((t, r));
                     }
                 }
             }
-        } else if let Some(r) = self.anchor_rects.get("right_panel") {
-            let cur = Self::tab_index(self.right_tab);
-            if cur != i && self.right_open {
-                let lower = Rect::from_min_max(egui::pos2(r.left(), r.center().y), r.max);
-                zones.push((lower.intersect(middle), format!("below {}", names[cur]), DockTo::Below(cur)));
+        } else if let Some(r) = self.anchor_rects.get("right_panel").filter(|_| self.right_open) {
+            if i != cur {
+                targets.push((cur, *r));
             }
         }
-        let accent = self.accent_c();
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("panel_drop_zones")));
+
+        // the squares: one at each edge of the window, and a cross of them on every other panel
+        let side = 46.0;
+        let mut squares: Vec<(Rect, DockTo)> = Vec::new();
+        let square = |x: f32, y: f32| Rect::from_center_size(egui::pos2(x, y), vec2(side, side));
+        for (to, x) in [(DockTo::Left, screen.left() + 34.0), (DockTo::Right, screen.right() - 34.0)] {
+            if offered(to) {
+                squares.push((square(x, mid), to));
+            }
+        }
+        for &(t, r) in &targets {
+            let dx = (r.width() / 2.0 - side / 2.0 - 4.0).clamp(side * 0.6, side + 6.0);
+            let dy = (r.height() / 2.0 - side / 2.0 - 4.0).clamp(side * 0.6, side + 6.0);
+            let m = r.center();
+            for (to, at) in [
+                (DockTo::Above(t), egui::pos2(m.x, m.y - dy)),
+                (DockTo::Below(t), egui::pos2(m.x, m.y + dy)),
+                (DockTo::Beside(t, true), egui::pos2(m.x - dx, m.y)),
+                (DockTo::Beside(t, false), egui::pos2(m.x + dx, m.y)),
+            ] {
+                if offered(to) {
+                    squares.push((square(at.x, at.y), to));
+                }
+            }
+        }
+
+        // no need to hit a square exactly: anywhere on a panel or near an edge works too
         let pointer = ctx.pointer_latest_pos();
-        let released = ctx.input(|inp| inp.pointer.any_released());
-        let mut chosen: Option<DockTo> = None;
-        // smaller zones are checked last so they win where zones overlap
-        zones.sort_by(|a, b| (b.0.width() * b.0.height()).partial_cmp(&(a.0.width() * a.0.height())).unwrap_or(std::cmp::Ordering::Equal));
-        let mut hovered_zone: Option<usize> = None;
-        for (n, (r, _, _)) in zones.iter().enumerate() {
-            if pointer.map(|p| r.contains(p)).unwrap_or(false) {
-                hovered_zone = Some(n);
+        let reach = (screen.width() * 0.2).clamp(120.0, 260.0);
+        let hot: Option<DockTo> = pointer.and_then(|p| {
+            if let Some((_, to)) = squares.iter().find(|(r, _)| r.contains(p)) {
+                return Some(*to);
+            }
+            if p.y < top || p.y > bottom {
+                return None;
+            }
+            let edge = |d: f32| {
+                if p.x < screen.left() + d {
+                    Some(DockTo::Left)
+                } else if p.x > screen.right() - d {
+                    Some(DockTo::Right)
+                } else {
+                    None
+                }
+            };
+            let found = if let Some(e) = edge(44.0) {
+                Some(e)
+            } else if let Some(&(t, r)) = targets.iter().find(|(_, r)| r.contains(p)) {
+                // the side of the panel's middle the pointer is towards
+                let d = p - r.center();
+                Some(if d.x.abs() > d.y.abs() {
+                    DockTo::Beside(t, d.x < 0.0)
+                } else if d.y < 0.0 {
+                    DockTo::Above(t)
+                } else {
+                    DockTo::Below(t)
+                })
+            } else if own.map_or(false, |r| r.contains(p)) {
+                // back where it came from: dropping here cancels
+                None
+            } else {
+                edge(reach)
+            };
+            found.filter(|to| offered(*to))
+        });
+
+        let accent = self.accent_c();
+        let base = c(self.ui.surface);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("panel_drop_zones")));
+
+        // where it will land
+        if let Some(to) = hot {
+            let width = (*self.panel_width(i)).min(screen.width() * 0.4);
+            let sidebar = self.anchor_rects.get("sidebar").copied();
+            let find = |t: usize| targets.iter().find(|(k, _)| *k == t).map(|(_, r)| *r);
+            let area = match to {
+                DockTo::Left => {
+                    // the song list's sidebar stays outside the panels
+                    let x = sidebar.filter(|_| !self.ui.sidebar_right).map_or(screen.left(), |r| r.right());
+                    Some(Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + width, bottom)))
+                }
+                DockTo::Right => {
+                    let x = sidebar.filter(|_| self.ui.sidebar_right).map_or(screen.right(), |r| r.left());
+                    Some(Rect::from_min_max(egui::pos2(x - width, top), egui::pos2(x, bottom)))
+                }
+                DockTo::Above(t) => find(t).map(|r| Rect::from_min_max(r.min, egui::pos2(r.right(), r.center().y))),
+                DockTo::Below(t) => find(t).map(|r| Rect::from_min_max(egui::pos2(r.left(), r.center().y), r.max)),
+                DockTo::Beside(t, true) => find(t).map(|r| Rect::from_min_max(r.min, egui::pos2(r.center().x, r.bottom()))),
+                DockTo::Beside(t, false) => find(t).map(|r| Rect::from_min_max(egui::pos2(r.center().x, r.top()), r.max)),
+                DockTo::Unstack => None,
+            };
+            if let Some(area) = area {
+                let area = area.shrink(3.0);
+                painter.rect_filled(area, 8.0, accent.gamma_multiply(0.22));
+                painter.rect_stroke(area, 8.0, egui::Stroke::new(2.0_f32, accent));
             }
         }
-        for (n, (r, label, kind)) in zones.iter().enumerate() {
-            let hot = hovered_zone == Some(n);
-            painter.rect_filled(*r, 6.0, accent.gamma_multiply(if hot { 0.35 } else { 0.12 }));
-            painter.rect_stroke(*r, 6.0, egui::Stroke::new(if hot { 2.5_f32 } else { 1.0_f32 }, accent));
-            // the label gets its own dark backing so it stays readable over the panel's text
-            let galley = painter.layout(label.clone(), FontId::proportional(14.0), Color32::WHITE, (r.width() - 16.0).max(20.0));
-            let at = r.center() - galley.size() / 2.0;
-            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(7.0, 4.0)), 6.0, Color32::from_black_alpha(215));
-            painter.galley(at, galley, Color32::WHITE);
-            if hot && released {
-                chosen = Some(*kind);
+
+        for &(r, to) in &squares {
+            let on = hot == Some(to);
+            let grow = ctx.animate_bool_with_time(egui::Id::new(("drop_square", r.center().x as i32, r.center().y as i32)), on, 0.1);
+            let r = r.expand(3.0 * grow);
+            painter.rect_filled(r.translate(vec2(0.0, 3.0)), 10.0, Color32::from_black_alpha(70));
+            painter.rect_filled(r, 10.0, if on { accent } else { Color32::from_rgb(base.r(), base.g(), base.b()) });
+            painter.rect_stroke(r, 10.0, egui::Stroke::new(1.0_f32, if on { accent } else { accent.gamma_multiply(0.6) }));
+            drop_icon(&painter, r, to, if on { c(self.ui.background) } else { accent });
+        }
+
+        if let Some(to) = hot {
+            if ctx.input(|inp| inp.pointer.any_released()) {
+                self.dock_panel(i, to);
             }
         }
-        if let Some(kind) = chosen {
-            self.dock_panel(i, kind);
-        }
+
+        // what is being dragged and where it would go, next to the pointer
         if let Some(p) = pointer {
+            let what = match hot {
+                Some(DockTo::Left) => "left edge".to_string(),
+                Some(DockTo::Right) => "right edge".to_string(),
+                Some(DockTo::Above(t)) => format!("above {}", names[t]),
+                Some(DockTo::Below(t)) => format!("below {}", names[t]),
+                Some(DockTo::Beside(t, true)) => format!("left of {}", names[t]),
+                Some(DockTo::Beside(t, false)) => format!("right of {}", names[t]),
+                Some(DockTo::Unstack) | None => "esc to cancel".to_string(),
+            };
+            let muted = c(self.ui.muted);
+            // near the right edge the label goes on the other side of the pointer, so it is not cut off
+            let flip = p.x > screen.right() - 190.0;
             egui::Area::new(egui::Id::new("panel_drag_ghost"))
                 .order(egui::Order::Tooltip)
-                .fixed_pos(p + vec2(14.0, 10.0))
+                .pivot(if flip { egui::Align2::RIGHT_TOP } else { egui::Align2::LEFT_TOP })
+                .fixed_pos(p + vec2(if flip { -14.0 } else { 14.0 }, 14.0))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new(names[i]).strong());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(RichText::new(names[i]).strong()).extend());
+                            ui.add(egui::Label::new(RichText::new(what).color(muted)).extend());
+                        });
                     });
                 });
         }
@@ -808,6 +935,9 @@ impl App {
         let accent = self.accent_c();
         let cover = self.ui.queue_cover;
         let mut qc = QCtx {
+            art_color: &self.art_color,
+            dynamic: self.ui.dynamic_color,
+            accent,
             art: &self.art,
             pending: &mut self.art_pending,
             tx: &self.art_tx,
@@ -855,14 +985,12 @@ impl App {
                     });
                 }
             });
-            if user_list.is_empty() {
-                zone_rect = Some(queue_drop_zone(ui, accent, muted, &mut out, user_list.len()));
-            }
             for i in 0..user_list.len() {
                 queue_row(ui, &mut qc, &user_list, true, i, &mut out);
             }
-            // while songs are being dragged from the list, there is always room to drop them here
-            if !user_list.is_empty() && egui::DragAndDrop::has_payload_of_type::<DragRows>(ui.ctx()) {
+            // only while songs are being dragged: songs from the list, or (with nothing queued yet) rows from below
+            let rows_from_list = egui::DragAndDrop::has_payload_of_type::<DragRows>(ui.ctx());
+            if rows_from_list || (user_list.is_empty() && egui::DragAndDrop::has_payload_of_type::<QDrag>(ui.ctx())) {
                 zone_rect = Some(queue_drop_zone(ui, accent, muted, &mut out, user_list.len()));
             }
             if !up_list.is_empty() {
@@ -911,6 +1039,12 @@ impl App {
         }
         if let Some(p) = out.info.take() {
             self.open_song_info(&p);
+        }
+        if let Some(i) = out.tags.take().and_then(|p| self.by_path.get(&p).copied()) {
+            self.open_meta_win(&[i]);
+        }
+        if let Some(i) = out.find_match.take().and_then(|p| self.by_path.get(&p).copied()) {
+            self.open_match_win(i);
         }
         if let Some(p) = out.share.take() {
             self.share_song(&p);
@@ -990,10 +1124,10 @@ impl App {
                 } else {
                     ui.label(RichText::new("no lyrics found").color(muted));
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("try again online").clicked() {
+                        if ui.button("search online again").clicked() {
                             refetch = true;
                         }
-                        if ui.button("load .ttml / .lrc").clicked() {
+                        if ui.button("load .ttml / .lrc...").clicked() {
                             import = true;
                         }
                     });
@@ -1009,16 +1143,15 @@ impl App {
                     }
                     egui::popup::popup_below_widget(ui, pid, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                         ui.set_min_width(150.0);
-                        if ui.button("refetch lyrics").clicked() {
+                        let kind = if l.word_synced { " · by word" } else if l.synced { " · synced" } else { "" };
+                        ui.label(RichText::new(format!("{}{kind}", l.source)).small().color(muted));
+                        ui.separator();
+                        if ui.button("search online again").clicked() {
                             refetch = true;
                         }
-                        if ui.button("load a file...").clicked() {
+                        if ui.button("load .ttml / .lrc...").clicked() {
                             import = true;
                         }
-                    });
-                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                        let kind = if l.word_synced { " · by word" } else if l.synced { " · synced" } else { "" };
-                        ui.add(egui::Label::new(RichText::new(format!("{}{kind}", l.source)).small().color(muted)).truncate());
                     });
                 }));
                 let cur = if l.synced {
@@ -1086,6 +1219,8 @@ impl App {
         let mut edit = false;
         let mut rematch = false;
         let mut meta = false;
+        let mut more = false;
+        let mut share = false;
         egui::ScrollArea::vertical().id_salt("info_scroll").show(ui, |ui| {
             let w = ui.available_width();
             if let Some(tex) = &self.cover {
@@ -1099,6 +1234,14 @@ impl App {
                 ui.label(RichText::new(format!("{}{}", t.album, year)).color(muted));
             }
             ui.label(RichText::new(fmt_time(t.duration as f32)).small().color(muted));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                more = ui.button("more info").clicked();
+                if super::shareable(&t) {
+                    share = ui.button("share").clicked();
+                }
+                meta = ui.button("edit tags...").clicked();
+            });
             ui.add_space(10.0);
             ui.separator();
             ui.label(RichText::new("last.fm match").color(muted));
@@ -1119,14 +1262,11 @@ impl App {
                 }
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("edit match").clicked() {
+                if ui.button("edit match...").clicked() {
                     edit = true;
                 }
                 if ui.button("re-match").clicked() {
                     rematch = true;
-                }
-                if ui.button("edit tags").clicked() {
-                    meta = true;
                 }
             });
             ui.add_space(8.0);
@@ -1142,6 +1282,12 @@ impl App {
         }
         if rematch {
             self.rematch(&t.path);
+        }
+        if more {
+            self.open_song_info(&t.path);
+        }
+        if share {
+            self.share_song(&t.path);
         }
     }
 }

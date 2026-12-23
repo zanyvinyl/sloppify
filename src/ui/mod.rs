@@ -1,4 +1,5 @@
 mod bar;
+mod dock;
 mod edit;
 mod fontpick;
 mod fullscreen;
@@ -19,7 +20,7 @@ mod topbar;
 mod widgets;
 pub use songinfo::{shareable, Share, SongInfo};
 
-use crate::app::{art_request, App, ArtJob, ArtSrc, DragRows, Region, Act};
+use crate::app::{art_request, App, ArtJob, ArtSrc, DragRows, QDrag, Region, Act};
 use crate::library::Track;
 use crate::theme::c;
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -91,6 +92,8 @@ impl App {
 
     pub fn draw(&mut self, ctx: &egui::Context) {
         self.extra_dividers.clear();
+        // widths changed while this frame is drawn are applied on the next one
+        self.panel_width_forced = std::mem::take(&mut self.force_panel_width);
         self.sync_cover_colors();
         self.update_glow_color(ctx);
         self.regions.clear();
@@ -138,7 +141,6 @@ impl App {
         if self.edit_mode {
             self.draw_edit(ctx);
         }
-        self.force_panel_width = false;
         self.apply_text_fx(ctx);
     }
 
@@ -207,24 +209,81 @@ impl App {
         }
     }
 
+    /// The covers of the songs being dragged, next to the pointer. Several are fanned out like cards.
     fn draw_drag_ghost(&mut self, ctx: &egui::Context) {
-        let Some(p) = egui::DragAndDrop::payload::<DragRows>(ctx) else { return };
-        let Some(pos) = ctx.pointer_latest_pos() else { return };
-        let n = p.0.len();
-        let label = if n == 1 {
-            self.library.get(p.0[0]).map(|t| t.title.clone()).unwrap_or_default()
+        const SHOWN: usize = 5;
+        let (tracks, total): (Vec<Track>, usize) = if let Some(p) = egui::DragAndDrop::payload::<DragRows>(ctx) {
+            (p.0.iter().filter_map(|&i| self.library.get(i)).take(SHOWN).cloned().collect(), p.0.len())
+        } else if let Some(d) = egui::DragAndDrop::payload::<QDrag>(ctx) {
+            let tracks = if d.user {
+                self.queue.user.iter().skip(d.idx).take(d.count.min(SHOWN)).cloned().collect()
+            } else {
+                self.queue.upcoming().iter().skip(d.idx).take(d.count.min(SHOWN)).cloned().collect()
+            };
+            (tracks, d.count)
         } else {
-            format!("{n} songs")
+            return;
         };
-        egui::Area::new(egui::Id::new("drag_ghost"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(pos + Vec2::new(14.0, 10.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(label).strong());
-                });
-            });
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        if tracks.is_empty() {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_covers")));
+        let (surface, accent, background) = (c(self.ui.surface), self.accent_c(), c(self.ui.background));
+        let size = 58.0;
+        let radius = self.ui.rounding.clamp(3.0, 9.0);
+        let middle = pos + Vec2::new(20.0 + size / 2.0, 16.0 + size / 2.0);
+        // the cards turn around a point below them, like a hand of cards
+        let pivot = middle + Vec2::new(0.0, size);
+        let n = tracks.len();
+        // the last one first, so the first song lies on top
+        for (k, t) in tracks.iter().enumerate().rev() {
+            let angle = (k as f32 - (n - 1) as f32 / 2.0) * 0.17;
+            let (sin, cos) = angle.sin_cos();
+            // the outline of a rounded square, around its own middle
+            let mut flat: Vec<Vec2> = Vec::new();
+            let h = size / 2.0 - radius;
+            for (corner, (cx, cy)) in [(h, h), (-h, h), (-h, -h), (h, -h)].into_iter().enumerate() {
+                for step in 0..=5 {
+                    let a = (corner as f32 + step as f32 / 5.0) * std::f32::consts::FRAC_PI_2;
+                    flat.push(Vec2::new(cx + a.cos() * radius, cy + a.sin() * radius));
+                }
+            }
+            let place = |v: Vec2| {
+                let d = middle + v - pivot;
+                pivot + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
+            };
+            let points: Vec<egui::Pos2> = flat.iter().map(|&v| place(v)).collect();
+            let shadow: Vec<egui::Pos2> = points.iter().map(|&p| p + Vec2::new(0.0, 3.0)).collect();
+            painter.add(egui::Shape::convex_polygon(shadow, Color32::from_black_alpha(80), egui::Stroke::NONE));
+            let key = t.art_key();
+            match self.art.get(&key) {
+                Some(tex) => {
+                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    let uv = |v: Vec2| egui::pos2(v.x / size + 0.5, v.y / size + 0.5);
+                    mesh.vertices.push(egui::epaint::Vertex { pos: place(Vec2::ZERO), uv: uv(Vec2::ZERO), color: Color32::WHITE });
+                    for (&v, &pos) in flat.iter().zip(&points) {
+                        mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv(v), color: Color32::WHITE });
+                    }
+                    let count = flat.len() as u32;
+                    for j in 0..count {
+                        mesh.add_triangle(0, 1 + j, 1 + (j + 1) % count);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+                None => {
+                    art_request(&mut self.art_pending, &self.art_tx, &key, ArtSrc::Audio(t.path.clone()));
+                    painter.add(egui::Shape::convex_polygon(points.clone(), surface, egui::Stroke::NONE));
+                }
+            }
+            painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.5_f32, Color32::from_white_alpha(170))));
+        }
+        if total > 1 {
+            let at = middle + Vec2::new(size / 2.0 + 6.0, -size / 2.0);
+            painter.circle_filled(at, 11.0, accent);
+            painter.text(at, egui::Align2::CENTER_CENTER, total.to_string(), egui::FontId::proportional(12.0), background);
+        }
+        ctx.request_repaint();
     }
 
     pub fn reg(&mut self, r: Region, rect: egui::Rect) {
@@ -332,7 +391,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(format!("delete \"{name}\"? the songs stay in your library."));
                 ui.horizontal(|ui| {
-                    if ui.button("delete").clicked() {
+                    if ui.button(egui::RichText::new("delete").color(egui::Color32::from_rgb(255, 110, 110))).clicked() {
                         yes = true;
                     }
                     if ui.button("cancel").clicked() {
@@ -411,6 +470,13 @@ pub(super) const EDGE_FADE: &str = "edge_fade";
 pub(super) fn edge_fade(area: egui::Rect, edge: f32, y: f32) -> f32 {
     let k = ((y - area.top()).min(area.bottom() - y) / edge).clamp(0.0, 1.0);
     k * k * (3.0 - 2.0 * k)
+}
+
+/// "1 song", "2 songs"
+pub(super) fn count(n: impl std::fmt::Display, what: &str) -> String {
+    let n = n.to_string();
+    let s = if n == "1" { "" } else { "s" };
+    format!("{n} {what}{s}")
 }
 
 /// A row whose items (label next to a button, ...) are all centred on one line.

@@ -418,6 +418,8 @@ pub struct UiProfile {
     pub panel_below: [i8; 3],
     /// split mode: relative height of each panel inside a stacked column
     pub panel_weight: [f32; 3],
+    /// split mode: which columns are drawn first, and so sit nearest the window edge
+    pub panel_order: [u8; 3],
     /// album cover in the player bar: rotation speed in degrees per second (0 = still)
     pub bar_cover_spin: f32,
     /// album cover in the player bar drawn as a circle (like a record)
@@ -584,6 +586,7 @@ impl Default for UiProfile {
             view_fade_ms: 180.0,
             panel_below: [-1; 3],
             panel_weight: [1.0; 3],
+            panel_order: [0, 1, 2],
             bar_cover_spin: 0.0,
             bar_cover_round: false,
             bg_path: String::new(),

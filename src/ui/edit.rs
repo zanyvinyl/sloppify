@@ -767,13 +767,13 @@ impl App {
                             }
                         }
                         ui.separator();
+                        if ui.selectable_label(self.edit_target == Region::Stickers, "elements").clicked() {
+                            self.edit_target = Region::Stickers;
+                        }
                         if ui.selectable_label(self.edit_target == Region::AllIcons, "icons").clicked() {
                             self.edit_target = Region::AllIcons;
                         }
                         self.add_menu(ui);
-                        if ui.selectable_label(self.edit_target == Region::Stickers, "elements").clicked() {
-                            self.edit_target = Region::Stickers;
-                        }
                         ui.separator();
                         if ui.button("save profile").clicked() {
                             self.save_profile();
@@ -794,20 +794,17 @@ impl App {
                     ui.label(RichText::new("edit mode").strong().color(accent));
                     ui.label("click anything to change it");
                     ui.separator();
+                    for (target, label) in [
+                        (Region::Global, "global style"),
+                        (Region::Background, "background"),
+                        (Region::Stickers, "elements"),
+                        (Region::AllIcons, "icons"),
+                    ] {
+                        if ui.selectable_label(self.edit_target == target, label).clicked() {
+                            self.edit_target = target;
+                        }
+                    }
                     self.add_menu(ui);
-                    ui.separator();
-                    if ui.button("global style").clicked() {
-                        self.edit_target = Region::Global;
-                    }
-                    if ui.button("background").clicked() {
-                        self.edit_target = Region::Background;
-                    }
-                    if ui.button("stickers").clicked() {
-                        self.edit_target = Region::Stickers;
-                    }
-                    if ui.button("icons").clicked() {
-                        self.edit_target = Region::AllIcons;
-                    }
                     ui.separator();
                     if ui.button("save profile").clicked() {
                         self.save_profile();
@@ -1087,14 +1084,18 @@ impl App {
                     _ => &mut p.info_width,
                 };
                 ui.add(egui::Slider::new(w, 140.0..=560.0).text("width"));
+                let mut left = p.panel_sides[i];
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut p.panel_sides[i], false, "right side");
-                    ui.radio_value(&mut p.panel_sides[i], true, "left side");
+                    ui.radio_value(&mut left, true, "left side");
+                    ui.radio_value(&mut left, false, "right side");
                 });
                 if i == 0 {
                     ui.add(egui::Slider::new(&mut p.queue_cover, 20.0..=90.0).text("album cover size"));
                 }
                 ui.checkbox(&mut p.split_panels, "separate panels");
+                if left != p.panel_sides[i] {
+                    self.set_column_side(i, left);
+                }
             }
             Region::Main => {
                 let open = &mut self.open_picker;

@@ -3,7 +3,7 @@ use crate::theme::c;
 use eframe::egui::{self, pos2, vec2, Align, Align2, FontId, Layout, Rect, RichText, Sense};
 
 /// The same left-to-right fading highlight as a selected song row, eased in and out.
-fn fade_highlight(ui: &egui::Ui, rect: Rect, col: egui::Color32, id: egui::Id, selected: bool, hovered: bool) {
+pub(super) fn fade_highlight(ui: &egui::Ui, rect: Rect, col: egui::Color32, id: egui::Id, selected: bool, hovered: bool) {
     let sel = ui.ctx().animate_bool_with_time(id.with("fade_sel"), selected, 0.18);
     let hov = ui.ctx().animate_bool_with_time(id.with("fade_hov"), hovered, 0.12);
     let a = (0.62 * sel + hov * if selected { 0.1 } else { 0.24 }).min(0.8);
@@ -33,7 +33,7 @@ impl App {
             egui::SidePanel::left("sidebar")
         };
         let w = self.ui.sidebar_width;
-        let side = if self.force_panel_width {
+        let side = if self.panel_width_forced {
             side.exact_width(w)
         } else {
             side.resizable(true).default_width(w).width_range(140.0..=520.0)
@@ -53,7 +53,7 @@ impl App {
                 .show_inside(ui, |ui| {
                     ui.add_space(6.0);
                     if self.scanning {
-                        ui.label(RichText::new(format!("scanning... {} tracks", self.scan_count)).small().color(muted));
+                        ui.label(RichText::new(format!("scanning... {}", super::count(self.scan_count, "song"))).small().color(muted));
                     }
                 });
 
@@ -205,7 +205,7 @@ impl App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("delete").clicked() {
+                        if ui.button("delete playlist").clicked() {
                             acts.push(Act::DeletePlaylist(i));
                             ui.close_menu();
                         }
@@ -214,7 +214,7 @@ impl App {
                 }
             });
         });
-        if !self.force_panel_width {
+        if !self.panel_width_forced && !self.force_panel_width {
             let nw = out.response.rect.width();
             if (nw - w).abs() > 1.0 {
                 self.ui.sidebar_width = nw;

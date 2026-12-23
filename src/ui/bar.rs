@@ -139,7 +139,8 @@ impl App {
                     ui.add(egui::Label::new(rt).truncate());
                 }
             });
-            if self.icon_button(ui, "like", 30.0, if liked { accent } else { muted }).clicked() {
+            let heart = self.icon_button(ui, "like", 30.0, if liked { accent } else { muted });
+            if heart.on_hover_text(if liked { "remove from liked" } else { "like" }).clicked() {
                 like = true;
             }
         });
@@ -173,14 +174,14 @@ impl App {
                 if self.icon_button(ui, "shuffle", 30.0, if sh { accent } else { muted }).on_hover_text("shuffle").clicked() {
                     self.set_shuffle(!sh);
                 }
-                if self.icon_button(ui, "prev", 34.0, text).clicked() {
+                if self.icon_button(ui, "prev", 34.0, text).on_hover_text("previous").clicked() {
                     self.prev_track();
                 }
                 let glyph = if self.paused { "play" } else { "pause" };
-                if self.icon_button_ex(ui, glyph, 42.0, bg, Some(text)).clicked() {
+                if self.icon_button_ex(ui, glyph, 42.0, bg, Some(text)).on_hover_text(glyph).clicked() {
                     self.toggle_pause();
                 }
-                if self.icon_button(ui, "next", 34.0, text).clicked() {
+                if self.icon_button(ui, "next", 34.0, text).on_hover_text("next").clicked() {
                     self.next_track(true);
                 }
                 let (name, col) = match self.queue.repeat {
@@ -308,7 +309,17 @@ impl App {
                 [38.0, 18.0],
                 egui::Label::new(RichText::new(format!("{}%", (self.settings.volume * 100.0).round() as i32)).small().color(muted)),
             );
-            let icon = self.icon_button(ui, "volume", 26.0, muted);
+            let silent = self.settings.volume <= 0.0;
+            let icon = self.icon_button(ui, "volume", 26.0, muted).on_hover_text(if silent { "unmute" } else { "mute" });
+            if icon.clicked() {
+                if silent {
+                    let back = if self.unmute_volume > 0.0 { self.unmute_volume } else { 0.5 };
+                    self.set_volume(back);
+                } else {
+                    self.unmute_volume = self.settings.volume;
+                    self.set_volume(0.0);
+                }
+            }
             let area = slider.rect.union(pct.rect).union(icon.rect);
             let over = ui.ctx().pointer_hover_pos().map(|p| area.contains(p)).unwrap_or(false);
             if over {
@@ -324,13 +335,13 @@ impl App {
             if self.icon_button(ui, "discord", 28.0, if dc { accent } else { muted }).on_hover_text("toggle activity").clicked() {
                 self.set_activity(!dc);
             }
-            let lyr = self.panel_open(RightTab::Lyrics);
-            if self.icon_button(ui, "lyrics", 28.0, if lyr { accent } else { muted }).on_hover_text("lyrics").clicked() {
-                self.toggle_right(RightTab::Lyrics);
-            }
             let inf = self.panel_open(RightTab::Info);
             if self.icon_button(ui, "info", 28.0, if inf { accent } else { muted }).on_hover_text("song info").clicked() {
                 self.toggle_right(RightTab::Info);
+            }
+            let lyr = self.panel_open(RightTab::Lyrics);
+            if self.icon_button(ui, "lyrics", 28.0, if lyr { accent } else { muted }).on_hover_text("lyrics").clicked() {
+                self.toggle_right(RightTab::Lyrics);
             }
             let q = self.panel_open(RightTab::Queue);
             if self.icon_button(ui, "queue", 28.0, if q { accent } else { muted }).on_hover_text("queue").clicked() {

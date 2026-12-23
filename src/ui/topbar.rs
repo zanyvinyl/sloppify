@@ -12,7 +12,7 @@ impl App {
         let muted = c(self.ui.muted);
         let h = self.ui.topbar_height;
         let panel = egui::TopBottomPanel::top("topbar").frame(frame);
-        let panel = if self.force_panel_width {
+        let panel = if self.panel_width_forced {
             panel.exact_height(h)
         } else {
             panel.resizable(true).default_height(h).height_range(34.0..=130.0)
@@ -86,7 +86,7 @@ impl App {
             }
             search_rect = edit.rect;
         });
-        if !self.force_panel_width {
+        if !self.panel_width_forced && !self.force_panel_width {
             let nh = out.response.rect.height();
             if (nh - h).abs() > 1.0 {
                 self.ui.topbar_height = nh;

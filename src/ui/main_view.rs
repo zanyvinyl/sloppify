@@ -199,16 +199,16 @@ impl App {
                 }
                 ui.label(
                     RichText::new(format!(
-                        "{}{}{} tracks",
+                        "{}{}{}",
                         subtitle,
                         if subtitle.is_empty() { "" } else { " · " },
-                        self.visible.len()
+                        super::count(self.visible.len(), "song")
                     ))
                     .color(muted),
                 );
                 if let Some(i) = pl_idx {
                     ui.horizontal(|ui| {
-                        if ui.small_button("set image").clicked() {
+                        if ui.small_button("set image...").clicked() {
                             self.pick_playlist_image(i);
                         }
                         if self.playlists.lists.get(i).map(|l| !l.image.is_empty()).unwrap_or(false) && ui.small_button("remove image").clicked() {
@@ -268,7 +268,8 @@ impl App {
                 acts.push(Act::Goto(View::Settings));
             }
         } else if all.is_empty() {
-            ui.label(RichText::new("nothing here").color(muted));
+            let none = if self.search.trim().is_empty() { "nothing here yet" } else { "no songs match the search" };
+            ui.label(RichText::new(none).color(muted));
         } else {
             self.track_table(ui, &mut acts, pl_idx);
         }
@@ -549,7 +550,9 @@ impl App {
                             }
                         }
                     });
-                    ui.separator();
+                    if many || group.is_some() {
+                        ui.separator();
+                    }
                     if many && ui.button("group selected songs").clicked() {
                         acts.push(Act::Group(targets.clone()));
                         ui.close_menu();
@@ -567,6 +570,31 @@ impl App {
                             super::FlagAct::GroupColor(g, c) => acts.push(Act::GroupColor(g, c)),
                         }
                     }
+                    ui.separator();
+                    if let Some(t) = lib.get(li).filter(|_| !many) {
+                        if ui.button("more info").clicked() {
+                            acts.push(Act::Info(t.path.clone()));
+                            ui.close_menu();
+                        }
+                        if super::shareable(t) && ui.button("share").clicked() {
+                            acts.push(Act::Share(t.path.clone()));
+                            ui.close_menu();
+                        }
+                    }
+                    if targets.iter().any(|&i| lib[i].path.starts_with(&remote_prefix))
+                        && ui.button(if many { "download selected" } else { "download" }).clicked()
+                    {
+                        acts.push(Act::SaveRemote(targets.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button(if many { "edit tags (selected)..." } else { "edit tags..." }).clicked() {
+                        acts.push(Act::EditMeta(targets.clone()));
+                        ui.close_menu();
+                    }
+                    if !many && ui.button("match on last.fm...").clicked() {
+                        acts.push(Act::OpenMatch(li));
+                        ui.close_menu();
+                    }
                     if let Some(pi) = in_playlist {
                         ui.separator();
                         if !many && ui.button("move up").clicked() {
@@ -581,31 +609,6 @@ impl App {
                             acts.push(Act::RemoveFromPlaylist(pi, targets.clone()));
                             ui.close_menu();
                         }
-                    }
-                    ui.separator();
-                    if targets.iter().any(|&i| lib[i].path.starts_with(&remote_prefix))
-                        && ui.button(if many { "download selected" } else { "download" }).clicked()
-                    {
-                        acts.push(Act::SaveRemote(targets.clone()));
-                        ui.close_menu();
-                    }
-                    if ui.button(if many { "edit tags (selected)..." } else { "edit tags..." }).clicked() {
-                        acts.push(Act::EditMeta(targets.clone()));
-                        ui.close_menu();
-                    }
-                    if let Some(t) = lib.get(li).filter(|_| !many) {
-                        if ui.button("more info").clicked() {
-                            acts.push(Act::Info(t.path.clone()));
-                            ui.close_menu();
-                        }
-                        if super::shareable(t) && ui.button("share").clicked() {
-                            acts.push(Act::Share(t.path.clone()));
-                            ui.close_menu();
-                        }
-                    }
-                    if !many && ui.button("match on last.fm...").clicked() {
-                        acts.push(Act::OpenMatch(li));
-                        ui.close_menu();
                     }
                 });
             });
@@ -626,6 +629,9 @@ impl App {
         let rounding = self.ui.rounding;
         let mut goto = None;
         egui::ScrollArea::vertical().id_salt("albums_scroll").show(ui, |ui| {
+            if !q.is_empty() && !self.albums.iter().any(|a| a.name.to_lowercase().contains(&q) || a.artist.to_lowercase().contains(&q)) {
+                ui.label(RichText::new("no albums match the search").color(muted));
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(16.0);
                 for a in &self.albums {
@@ -733,7 +739,7 @@ impl App {
                     Some(p) => (format!("song:{p}"), ArtSrc::Audio(p)),
                     None => ("home:liked".to_string(), ArtSrc::Image(String::new())),
                 };
-                if self.home_tile(ui, s, &key, src, "♥", "liked songs", &format!("{liked} songs")) {
+                if self.home_tile(ui, s, &key, src, "♥", "liked songs", &super::count(liked, "song")) {
                     goto = Some(View::Liked);
                 }
                 for i in 0..self.playlists.lists.len() {
@@ -746,7 +752,7 @@ impl App {
                         (format!("home:pl{i}"), ArtSrc::Image(String::new()))
                     };
                     let letter = l.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                    if self.home_tile(ui, s, &key, src, &letter, &l.name, &format!("{} songs", l.tracks.len())) {
+                    if self.home_tile(ui, s, &key, src, &letter, &l.name, &super::count(l.tracks.len(), "song")) {
                         goto = Some(View::Playlist(i));
                     }
                 }
@@ -797,18 +803,35 @@ impl App {
             .filter(|&i| q.is_empty() || self.artists[i].name.to_lowercase().contains(&q))
             .collect();
         let mut goto = None;
-        egui::ScrollArea::vertical().id_salt("artists_scroll").show_rows(ui, 30.0, list.len(), |ui, range| {
+        if list.is_empty() && !q.is_empty() {
+            ui.label(RichText::new("no artists match the search").color(muted));
+        }
+        let (text, accent) = (c(self.ui.text), self.accent_c());
+        egui::ScrollArea::vertical().id_salt("artists_scroll").auto_shrink([false, false]).show_rows(ui, 30.0, list.len(), |ui, range| {
             for r in range {
                 let a = &self.artists[list[r]];
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_sized([ui.available_width() - 90.0, 26.0], egui::SelectableLabel::new(false, &a.name))
-                        .clicked()
-                    {
-                        goto = Some(View::Artist(a.name.clone()));
-                    }
-                    ui.label(RichText::new(format!("{} tracks", a.count)).small().color(muted));
-                });
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, self.ui.rounding.min(8.0), accent.gamma_multiply(0.22));
+                }
+                let n = ui.painter().text(
+                    egui::pos2(rect.right() - 12.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    super::count(a.count, "song"),
+                    FontId::proportional(12.0),
+                    muted,
+                );
+                let name_area = Rect::from_min_max(rect.min, egui::pos2(n.left() - 8.0, rect.bottom()));
+                ui.painter().with_clip_rect(name_area.intersect(ui.clip_rect())).text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &a.name,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    text,
+                );
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    goto = Some(View::Artist(a.name.clone()));
+                }
             }
         });
         if let Some(v) = goto {
