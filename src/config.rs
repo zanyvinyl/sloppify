@@ -320,6 +320,9 @@ pub struct Knob {
     pub outline: f32,
     pub outline_color: [u8; 3],
     pub thickness: f32,
+    /// draw the progress bar as the waveform of the song (without the dot)
+    pub wave: bool,
+    pub wave_height: f32,
 }
 
 impl Default for Knob {
@@ -332,6 +335,8 @@ impl Default for Knob {
             outline: 0.0,
             outline_color: [0, 0, 0],
             thickness: 4.0,
+            wave: false,
+            wave_height: 26.0,
         }
     }
 }

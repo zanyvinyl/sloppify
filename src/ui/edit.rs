@@ -652,19 +652,27 @@ impl App {
             .map(|l| l == overlay.response.layer_id)
             .unwrap_or(false);
 
-        let mut hit_sticker: Option<u64> = None;
-        let mut hit_region: Option<(Region, Rect)> = None;
+        // everything under the pointer, what is on top first: elements, then the parts from small to large
+        let mut under: Vec<(Option<u64>, Option<(Region, Rect)>)> = Vec::new();
         if let (Some(p), true) = (pointer, over_overlay) {
-            hit_sticker = self.sticker_rects.iter().rev().find(|(_, r)| r.contains(p)).map(|(i, _)| *i);
-            if hit_sticker.is_none() {
-                hit_region = self
-                    .regions
-                    .iter()
-                    .filter(|(_, r)| r.contains(p))
-                    .min_by(|a, b| (a.1.width() * a.1.height()).partial_cmp(&(b.1.width() * b.1.height())).unwrap_or(std::cmp::Ordering::Equal))
-                    .cloned();
+            under.extend(self.sticker_rects.iter().rev().filter(|(_, r)| r.contains(p)).map(|(i, _)| (Some(*i), None)));
+            let mut parts: Vec<(Region, Rect)> = self.regions.iter().filter(|(_, r)| r.contains(p)).cloned().collect();
+            parts.sort_by(|a, b| a.1.area().total_cmp(&b.1.area()));
+            parts.dedup_by(|a, b| a.0 == b.0);
+            under.extend(parts.into_iter().map(|part| (None, Some(part))));
+        }
+        // clicking the same spot again steps down one
+        let last_id = Id::new("edit_last_click");
+        let last: Option<(Pos2, usize)> = ctx.data(|d| d.get_temp(last_id));
+        let same_spot = |p: Pos2| last.filter(|(at, _)| at.distance(p) < 5.0).map(|(_, depth)| depth);
+        let mut depth = pointer.and_then(same_spot).unwrap_or(0);
+        if resp.clicked() && !under.is_empty() {
+            if let Some(p) = pointer {
+                depth = same_spot(p).map(|d| (d + 1) % under.len()).unwrap_or(0);
+                ctx.data_mut(|d| d.insert_temp(last_id, (p, depth)));
             }
         }
+        let (hit_sticker, hit_region) = under.get(depth % under.len().max(1)).cloned().unwrap_or((None, None));
 
         let hl = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("edit_hl")));
         if let Some(id) = hit_sticker {
@@ -687,7 +695,10 @@ impl App {
         }
 
         if resp.drag_started() {
-            if let Some(id) = hit_sticker {
+            // an element picked by clicking through stays the one that is dragged, even when covered
+            let pressed = ctx.input(|i| i.pointer.press_origin());
+            let picked = self.sel_sticker.filter(|id| pressed.is_some_and(|p| self.sticker_rects.iter().any(|(i, r)| i == id && r.contains(p))));
+            if let Some(id) = picked.or(hit_sticker) {
                 self.drag_sticker = Some(id);
                 self.sel_sticker = Some(id);
                 self.edit_target = Region::Stickers;
@@ -979,6 +990,12 @@ impl App {
             Region::SeekBar => {
                 let open = &mut self.open_picker;
                 let k = &mut self.ui.knob;
+                ui.checkbox(&mut k.wave, "show the song's waveform");
+                if k.wave {
+                    ui.add(egui::Slider::new(&mut k.wave_height, 12.0..=60.0).text("waveform height"));
+                    return;
+                }
+                ui.separator();
                 ui.label(RichText::new("the dot on the progress bar").strong());
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut k.show, 0, "on hover");

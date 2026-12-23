@@ -1,7 +1,7 @@
 use crate::app::{fmt_time, App, Region, RightTab};
 use crate::config::Repeat;
 use crate::theme::c;
-use eframe::egui::{self, Align, Layout, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, vec2, Align, Layout, Rect, RichText, Sense, Vec2};
 use egui_extras::{Size, StripBuilder};
 
 /// Draws a cover as a disc whose picture can be turned (like a record).
@@ -24,12 +24,33 @@ fn paint_disc(painter: &egui::Painter, tex: egui::TextureId, center: egui::Pos2,
 }
 
 impl App {
+    /// The waveform of the playing song, worked out in the background the first time.
+    fn current_wave(&mut self) -> Option<std::sync::Arc<Vec<f32>>> {
+        let path = self.player.as_ref()?.current_path()?;
+        if let Some(w) = self.waves.get(&path) {
+            return (!w.is_empty()).then(|| w.clone());
+        }
+        if self.waves.len() > 50 {
+            self.waves.clear();
+        }
+        self.waves.insert(path.clone(), Default::default());
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let w = std::sync::Arc::new(crate::engine::waveform(&path, 600));
+            crate::app::run(&tx, &ctx, move |a| {
+                a.waves.insert(path, w);
+            });
+        });
+        None
+    }
+
     pub fn draw_bar(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::none()
             .fill(self.panel_fill(self.ui.panel))
             .inner_margin(egui::Margin::symmetric(14.0, 8.0));
         let out = egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(self.ui.bar_height)
+            // never so short that the waveform would hang off the bottom
+            .exact_height(if self.ui.knob.wave { self.ui.bar_height.max(44.0 + self.ui.knob.wave_height + 24.0) } else { self.ui.bar_height })
             .frame(frame)
             .show(ctx, |ui| {
                 StripBuilder::new(ui)
@@ -139,6 +160,10 @@ impl App {
         let bg = c(self.ui.background);
         ui.vertical(|ui| {
             let w = ui.available_width();
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let knob = &self.ui.knob;
+            let below = if knob.wave { knob.wave_height + 4.0 } else { (knob.thickness.max(knob.size * 2.0 + knob.outline * 2.0) + 10.0).max(18.0) };
+            ui.add_space(((ui.available_height() - 44.0 - 2.0 - below) / 2.0).max(0.0));
             ui.allocate_ui_with_layout(Vec2::new(w, 44.0), Layout::left_to_right(Align::Center), |ui| {
                 let gap = 12.0;
                 ui.spacing_mut().item_spacing.x = gap;
@@ -173,10 +198,15 @@ impl App {
                 None => self.position().min(if dur > 0.0 { dur } else { f32::MAX }),
             };
             let knob = self.ui.knob.clone();
-            let row_h = (knob.thickness.max(knob.size * 2.0 + knob.outline * 2.0) + 10.0).max(18.0);
+            let wave = if knob.wave { self.current_wave() } else { None };
+            let row_h = if knob.wave { knob.wave_height + 4.0 } else { (knob.thickness.max(knob.size * 2.0 + knob.outline * 2.0) + 10.0).max(18.0) };
             ui.allocate_ui_with_layout(Vec2::new(w, row_h), Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new(fmt_time(pos)).small().color(muted));
-                let bar_w = (ui.available_width() - 44.0).max(50.0);
+                let side = vec2(40.0, row_h);
+                ui.allocate_ui_with_layout(side, Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_min_size(side);
+                    ui.label(RichText::new(fmt_time(pos)).small().color(muted));
+                });
+                let bar_w = (ui.available_width() - side.x - ui.spacing().item_spacing.x).max(50.0);
                 let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, row_h), Sense::click_and_drag());
                 self.reg(Region::SeekBar, rect);
@@ -184,10 +214,17 @@ impl App {
                 let hot = resp.hovered() || resp.dragged();
                 let p = ui.painter();
                 let r = knob.thickness * 0.5;
-                p.rect_filled(bar, r, c(self.ui.surface));
-                let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, knob.thickness));
-                p.rect_filled(fill, r, if hot { accent } else { text });
-                let visible = match knob.show {
+                let played = if hot { accent } else { text };
+                if let Some(w) = wave.as_deref() {
+                    paint_wave(p, rect, w, frac, played, c(self.ui.muted).gamma_multiply(0.45));
+                } else {
+                    p.rect_filled(bar, r, c(self.ui.surface));
+                    let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, knob.thickness));
+                    p.rect_filled(fill, r, played);
+                }
+                // the waveform has no dot
+                let show = if knob.wave { 2 } else { knob.show };
+                let visible = match show {
                     1 => true,
                     2 => false,
                     _ => hot,
@@ -244,7 +281,10 @@ impl App {
                         self.seek(frac_at(pp.x) * dur);
                     }
                 }
-                ui.label(RichText::new(fmt_time(dur)).small().color(muted));
+                ui.allocate_ui_with_layout(side, Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_size(side);
+                    ui.label(RichText::new(fmt_time(dur)).small().color(muted));
+                });
             });
         });
     }
@@ -297,5 +337,21 @@ impl App {
                 self.toggle_right(RightTab::Queue);
             }
         });
+    }
+}
+
+/// Thin upright bars, as tall as the song is loud there; the played part is drawn in `played`.
+fn paint_wave(p: &egui::Painter, rect: Rect, wave: &[f32], frac: f32, played: egui::Color32, rest: egui::Color32) {
+    let step = 3.0;
+    let n = (rect.width() / step).floor().max(1.0) as usize;
+    let edge = rect.left() + rect.width() * frac;
+    for i in 0..n {
+        let a = i * wave.len() / n;
+        let b = ((i + 1) * wave.len() / n).max(a + 1).min(wave.len());
+        let loud = wave[a..b].iter().fold(0.0f32, |m, v| m.max(*v));
+        let h = (loud * (rect.height() - 4.0)).max(2.0);
+        let x = rect.left() + (rect.width() - (n as f32 * step - 1.0)) / 2.0 + i as f32 * step;
+        let bar = Rect::from_min_size(egui::pos2(x, rect.center().y - h / 2.0), Vec2::new(2.0, h));
+        p.rect_filled(bar, 1.0, if x < edge { played } else { rest });
     }
 }

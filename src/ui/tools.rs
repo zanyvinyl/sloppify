@@ -11,7 +11,8 @@ use std::sync::Arc;
 pub struct EditorState {
     pub path: String,
     pub clip: Option<Arc<Clip>>,
-    pub wave: Vec<(f32, f32)>,
+    /// the part of the song the waveform shows: (first second, length); length 0 = all of it
+    pub view: (f32, f32),
     pub edit: Edit,
     pub loading: bool,
     pub msg: String,
@@ -28,7 +29,7 @@ impl Default for EditorState {
         Self {
             path: String::new(),
             clip: None,
-            wave: Vec::new(),
+            view: (0.0, 0.0),
             edit: Edit::default(),
             loading: false,
             msg: String::new(),
@@ -75,7 +76,7 @@ pub struct ToolsState {
 }
 
 fn fmt_secs(s: f32) -> String {
-    format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
+    format!("{}:{:05.2}", (s / 60.0) as u32, s % 60.0)
 }
 
 impl App {
@@ -247,7 +248,7 @@ impl App {
         let ed = &mut self.tools.ed;
         ed.path = path.clone();
         ed.clip = None;
-        ed.wave.clear();
+        ed.view = (0.0, 0.0);
         ed.edit = Edit::default();
         ed.loading = true;
         ed.msg = "reading the song...".into();
@@ -262,7 +263,6 @@ impl App {
                 ed.loading = false;
                 match res {
                     Ok(clip) => {
-                        ed.wave = audiofx::waveform(&clip, 1200);
                         ed.msg = format!("{} loaded", fmt_secs(clip.seconds()));
                         ed.clip = Some(Arc::new(clip));
                     }
@@ -404,13 +404,40 @@ impl App {
 
         // ---- waveform with trim handles
         let width = ui.available_width().min(900.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 120.0), Sense::hover());
+        let (rect, pan) = ui.allocate_exact_size(Vec2::new(width, 120.0), Sense::drag());
+        // never closer than a twentieth of a second across the whole box
+        let closest = 0.05f32.min(dur);
+        let (mut from, mut span) = self.tools.ed.view;
+        if span <= 0.0 {
+            (from, span) = (0.0, dur);
+        }
+        let zoom_to = |from: &mut f32, span: &mut f32, factor: f32, at: f32| {
+            // the moment under `at` (0..1 across the box) stays where it is
+            let fixed = *from + *span * at;
+            *span = (*span * factor).clamp(closest, dur.max(closest));
+            *from = fixed - *span * at;
+        };
+        if let Some(p) = pan.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            let factor = (-scroll.y * 0.006).exp() / pinch;
+            if factor != 1.0 {
+                zoom_to(&mut from, &mut span, factor, (p.x - rect.left()) / rect.width());
+            }
+            from -= scroll.x / rect.width() * span;
+            // the page must not scroll while the wheel is zooming
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        }
+        if pan.dragged() {
+            from -= pan.drag_delta().x / rect.width() * span;
+        }
+        from = from.clamp(0.0, (dur - span).max(0.0));
+
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, surface);
         let mid = rect.center().y;
-        let cols = self.tools.ed.wave.len().max(1);
-        for x in 0..rect.width() as usize {
-            let (lo, hi) = self.tools.ed.wave[(x * cols / rect.width().max(1.0) as usize).min(cols - 1)];
+        let frame_at = |t: f32| (t * clip.rate as f32) as usize;
+        let columns = audiofx::waveform_range(&clip, frame_at(from), frame_at(from + span), rect.width() as usize);
+        for (x, (lo, hi)) in columns.into_iter().enumerate() {
             let xx = rect.left() + x as f32;
             painter.line_segment(
                 [egui::pos2(xx, mid - hi.min(1.0) * 52.0), egui::pos2(xx, mid - lo.max(-1.0) * 52.0 + 1.0)],
@@ -418,30 +445,72 @@ impl App {
             );
         }
         let (s, e) = (self.tools.ed.edit.start, if self.tools.ed.edit.end > 0.0 { self.tools.ed.edit.end } else { dur });
-        let to_x = |t: f32| rect.left() + t / dur.max(0.001) * rect.width();
+        let to_x = |t: f32| rect.left() + (t - from) / span.max(0.001) * rect.width();
         // the parts that will be cut away are dimmed
-        painter.rect_filled(Rect::from_min_max(rect.min, egui::pos2(to_x(s), rect.bottom())), 6.0, Color32::from_black_alpha(150));
-        painter.rect_filled(Rect::from_min_max(egui::pos2(to_x(e), rect.top()), rect.max), 6.0, Color32::from_black_alpha(150));
+        let inside = |x: f32| x.clamp(rect.left(), rect.right());
+        painter.rect_filled(Rect::from_min_max(rect.min, egui::pos2(inside(to_x(s)), rect.bottom())), 6.0, Color32::from_black_alpha(150));
+        painter.rect_filled(Rect::from_min_max(egui::pos2(inside(to_x(e)), rect.top()), rect.max), 6.0, Color32::from_black_alpha(150));
         let mut new_s = s;
         let mut new_e = e;
         for (is_start, t) in [(true, s), (false, e)] {
-            let hr = Rect::from_center_size(egui::pos2(to_x(t), mid), Vec2::new(14.0, 120.0));
+            let x = to_x(t);
+            if x < rect.left() - 1.0 || x > rect.right() + 1.0 {
+                continue;
+            }
+            let hr = Rect::from_center_size(egui::pos2(x, mid), Vec2::new(14.0, 120.0));
             let resp = ui.interact(hr, ui.id().with(("trim", is_start)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            painter.rect_filled(Rect::from_center_size(egui::pos2(to_x(t), mid), Vec2::new(4.0, 120.0)), 2.0, accent);
-            painter.circle_filled(egui::pos2(to_x(t), rect.top() + 8.0), 6.0, accent);
+            painter.rect_filled(Rect::from_center_size(egui::pos2(x, mid), Vec2::new(4.0, 120.0)), 2.0, accent);
+            painter.circle_filled(egui::pos2(x, rect.top() + 8.0), 6.0, accent);
+            // moved by how far the mouse went, so grabbing a handle never makes it jump
             if resp.dragged() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let secs = ((p.x - rect.left()) / rect.width() * dur).clamp(0.0, dur);
-                    if is_start {
-                        new_s = secs.min(e - 0.1).max(0.0);
-                    } else {
-                        new_e = secs.max(s + 0.1).min(dur);
-                    }
+                let secs = t + resp.drag_delta().x / rect.width() * span;
+                if is_start {
+                    new_s = secs.min(e - 0.01).max(0.0);
+                } else {
+                    new_e = secs.max(s + 0.01).min(dur);
                 }
             }
         }
+        // where the box is inside the whole song
+        let (strip, strip_resp) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::click_and_drag());
+        ui.painter().rect_filled(strip, 4.0, surface);
+        let part = |t: f32| strip.left() + t / dur.max(0.001) * strip.width();
+        let thumb = Rect::from_min_max(egui::pos2(part(from), strip.top()), egui::pos2(part(from + span).max(part(from) + 6.0), strip.bottom()));
+        ui.painter().rect_filled(thumb, 4.0, muted);
+        if let Some(p) = strip_resp.interact_pointer_pos() {
+            from = (p.x - strip.left()) / strip.width() * dur - span / 2.0;
+        }
+        ui.label(RichText::new("scroll over the waveform to zoom, drag it to move along").small().color(muted));
+        super::centered_row(ui, |ui| {
+            // the buttons zoom around the middle of what is shown
+            if ui.button("zoom in").clicked() {
+                zoom_to(&mut from, &mut span, 0.5, 0.5);
+            }
+            if ui.button("zoom out").clicked() {
+                zoom_to(&mut from, &mut span, 2.0, 0.5);
+            }
+            if ui.button("whole song").clicked() {
+                (from, span) = (0.0, dur);
+            }
+            if ui.button("go to start").clicked() {
+                from = new_s - span / 2.0;
+            }
+            if ui.button("go to end").clicked() {
+                from = new_e - span / 2.0;
+            }
+        });
+        // exact times, in hundredths of a second
+        super::centered_row(ui, |ui| {
+            let (low, high) = (new_s + 0.01, (new_e - 0.01).max(0.0));
+            ui.label("start");
+            ui.add(egui::DragValue::new(&mut new_s).speed(0.01).range(0.0..=high).fixed_decimals(2).suffix(" s"));
+            ui.label("end");
+            ui.add(egui::DragValue::new(&mut new_e).speed(0.01).range(low..=dur).fixed_decimals(2).suffix(" s"));
+        });
+        self.tools.ed.view = (from.clamp(0.0, (dur - span).max(0.0)), span);
         self.tools.ed.edit.start = new_s;
-        self.tools.ed.edit.end = if new_e >= dur - 0.01 { 0.0 } else { new_e };
+        // 0 = up to the very end. No margin: zoomed in, one move of the mouse is only a few milliseconds
+        self.tools.ed.edit.end = if new_e >= dur { 0.0 } else { new_e };
         let (s, e) = (self.tools.ed.edit.start, if self.tools.ed.edit.end > 0.0 { self.tools.ed.edit.end } else { dur });
         let speed = self.tools.ed.edit.speed.max(0.1);
         ui.label(RichText::new(format!("keeps {} to {}  ·  result about {}", fmt_secs(s), fmt_secs(e), fmt_secs((e - s) / speed))).small().color(muted));

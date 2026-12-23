@@ -303,6 +303,8 @@ pub struct App {
     pub plays: HashMap<String, config::PlayStat>,
     pub song_info: Option<crate::ui::SongInfo>,
     pub share: Option<crate::ui::Share>,
+    /// waveforms of recently played songs (empty while one is being worked out)
+    pub waves: HashMap<String, Arc<Vec<f32>>>,
     pub started_unix: i64,
     pub seeking: Option<f32>,
 
@@ -600,6 +602,7 @@ impl App {
             plays: config::load("plays.json"),
             song_info: None,
             share: None,
+            waves: HashMap::new(),
             started_unix: 0,
             seeking: None,
             matches,

@@ -73,10 +73,38 @@ struct Global {
     trim: AtomicBool,
 }
 
-/// samples this quiet (of 32767, about -80 dB) count as no sound at all
-const SILENT: u16 = 3;
-/// a song's opening counts as silent up to about -60 dB
-const QUIET_START: u16 = 33;
+/// samples this quiet (of 32767, about -60 dB) count as no sound: encoders leave a faint tail and
+/// lead-in around a song, which is heard as a tiny break between two songs that belong together
+const SILENT: u16 = 33;
+
+/// The loudness over the length of a song, as `buckets` values from 0 to 1, for the waveform bar.
+pub fn waveform(path: &str, buckets: usize) -> Vec<f32> {
+    let Ok(dec) = open_at(path, 0) else { return Vec::new() };
+    // first in small pieces of equal length, since the length of the song is not known yet
+    let piece = (dec.sample_rate() as usize * dec.channels().max(1) as usize / 40).max(1);
+    let (mut pieces, mut sum, mut n) = (Vec::new(), 0.0f64, 0usize);
+    for s in dec {
+        sum += (s as f64 / 32768.0).powi(2);
+        n += 1;
+        if n == piece {
+            pieces.push((sum / n as f64).sqrt() as f32);
+            (sum, n) = (0.0, 0);
+        }
+    }
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<f32> = (0..buckets)
+        .map(|i| {
+            let a = i * pieces.len() / buckets;
+            let b = ((i + 1) * pieces.len() / buckets).max(a + 1).min(pieces.len());
+            pieces[a..b].iter().sum::<f32>() / (b - a) as f32
+        })
+        .collect();
+    let top = out.iter().fold(0.0f32, |m, v| m.max(*v)).max(1e-4);
+    out.iter_mut().for_each(|v| *v /= top);
+    out
+}
 
 /// The frame after the last one with any sound in it.
 fn sound_end(path: &str) -> Option<u64> {
@@ -105,8 +133,6 @@ struct Shared {
     /// where the sound of this song ends, once it has been looked for
     end_frame: AtomicU64,
     measured: AtomicBool,
-    /// start at the first sound instead of at the start of the file
-    skip_lead: AtomicBool,
     /// result of a background seek: (seek generation, decoder already at the new position)
     swap: Mutex<Option<(u64, Option<Decoder<BufReader<File>>>)>>,
 }
@@ -138,7 +164,6 @@ impl Shared {
             seek_ms: AtomicI64::new(-1),
             end_frame: AtomicU64::new(u64::MAX),
             measured: AtomicBool::new(false),
-            skip_lead: AtomicBool::new(false),
             swap: Mutex::new(None),
         }
     }
@@ -182,18 +207,16 @@ fn ramp_toward(cur: f32, target: f32, ms: f32, rate: u32) -> f32 {
     }
 }
 
-impl Voice {
-    /// Reads past the silent start of the file (30 seconds at most).
-    fn skip_silence(&mut self) {
-        for _ in 0..self.rate as u64 * 30 {
-            let frame: Vec<i16> = (0..self.ch).filter_map(|_| self.inner.next()).collect();
-            if frame.len() < self.ch as usize || frame.iter().any(|s| s.unsigned_abs() > QUIET_START) {
-                self.head = frame.into_iter().rev().collect();
-                return;
-            }
-            self.sh.frames.fetch_add(1, Relaxed);
+/// Reads past the silent start of a file (30 seconds at most). Returns the first frame with sound,
+/// backwards so it can be popped, and how many frames were skipped.
+fn skip_silence(inner: &mut impl Iterator<Item = i16>, ch: u16, rate: u32) -> (Vec<i16>, u64) {
+    for skipped in 0..rate as u64 * 30 {
+        let frame: Vec<i16> = (0..ch).filter_map(|_| inner.next()).collect();
+        if frame.len() < ch as usize || frame.iter().any(|s| s.unsigned_abs() > SILENT) {
+            return (frame.into_iter().rev().collect(), skipped);
         }
     }
+    (Vec::new(), rate as u64 * 30)
 }
 
 impl Iterator for Voice {
@@ -247,9 +270,6 @@ impl Iterator for Voice {
                 if go {
                     self.started = true;
                     self.sh.started.store(true, Relaxed);
-                    if self.sh.skip_lead.load(Relaxed) && self.g.trim.load(Relaxed) && !self.seeking && self.sh.frames.load(Relaxed) == 0 {
-                        self.skip_silence();
-                    }
                 }
             }
             let target = f32::from_bits(self.sh.target.load(Relaxed));
@@ -402,11 +422,18 @@ impl Engine {
 
     fn make_voice(&self, path: &str, wait_for: Option<Arc<Shared>>, go: bool) -> Result<Slot, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
-        let inner = Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+        let mut inner = Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
         let duration = inner.total_duration().map(|d| d.as_secs_f32()).unwrap_or(0.0);
         let (ch, rate) = (inner.channels().max(1), inner.sample_rate().max(1));
         let sh = Arc::new(Shared::new(rate));
         sh.go.store(go, Relaxed);
+        // done while loading, so nothing is left to do at the moment the song has to start
+        let mut head = Vec::new();
+        if self.g.trim.load(Relaxed) {
+            let (first, skipped) = skip_silence(&mut inner, ch, rate);
+            head = first;
+            sh.frames.store(skipped, Relaxed);
+        }
         self.ctrl.add(Voice {
             path: path.to_string(),
             seeking: false,
@@ -427,7 +454,7 @@ impl Engine {
             frame_sum: 0.0,
             eq: Filter::new(rate, ch),
             eq_wait: 0,
-            head: Vec::new(),
+            head,
         });
         Ok(Slot {
             sh,
@@ -448,7 +475,6 @@ impl Engine {
     pub fn play_now(&mut self, path: &str) -> Result<(), String> {
         let slot = self.make_voice(path, None, true)?;
         slot.sh.ramp_ms.store(self.fade_ms, Relaxed);
-        slot.sh.skip_lead.store(true, Relaxed);
         if let Some(old) = self.cur.take() {
             self.fade_out(&old, self.fade_ms);
         }
@@ -484,7 +510,6 @@ impl Engine {
         }
         if let Ok(slot) = self.make_voice(path, Some(cur.sh.clone()), false) {
             slot.sh.ramp_ms.store(0, Relaxed);
-            slot.sh.skip_lead.store(true, Relaxed);
             self.next = Some(slot);
         }
     }

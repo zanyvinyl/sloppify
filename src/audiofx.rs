@@ -212,14 +212,22 @@ pub fn render(src: &Clip, e: &Edit) -> Clip {
 }
 
 /// min / max of the audio for each of `columns` slices, for drawing a waveform.
+#[cfg(test)]
 pub fn waveform(c: &Clip, columns: usize) -> Vec<(f32, f32)> {
-    let frames = c.frames();
+    waveform_range(c, 0, c.frames(), columns)
+}
+
+/// Lowest and highest sample in each of `columns` slices of the frames from `from` to `to`.
+pub fn waveform_range(c: &Clip, from: usize, to: usize, columns: usize) -> Vec<(f32, f32)> {
+    let to = to.min(c.frames());
+    let frames = to.saturating_sub(from);
     if frames == 0 || columns == 0 {
         return vec![];
     }
     (0..columns)
         .map(|i| {
-            let (a, b) = (i * frames / columns, ((i + 1) * frames / columns).max(i * frames / columns + 1).min(frames));
+            let a = from + i * frames / columns;
+            let b = (from + (i + 1) * frames / columns).max(a + 1).min(to);
             let mut lo = 0.0f32;
             let mut hi = 0.0f32;
             // look at a few samples per slice, that is enough for a picture
