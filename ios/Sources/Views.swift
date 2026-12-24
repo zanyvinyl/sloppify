@@ -19,10 +19,12 @@ struct RootView: View {
     @EnvironmentObject var player: Player
     @State private var tab = Tab.library
     @State private var showPlayer = false
+    @State private var typing = false
 
     var body: some View {
+        // the bar takes its own space under the pages: an inset did not reach the lists inside them
+        VStack(spacing: 0) {
         ZStack {
-            Backdrop(image: theme.data.background_image)
             // every tab stays alive so scroll positions and searches are kept
             ForEach(Tab.allCases, id: \.self) { t in
                 NavigationStack {
@@ -40,7 +42,11 @@ struct RootView: View {
         }
         .animation(.easeOut(duration: 0.22), value: tab)
         .onChange(of: theme.fontName) { _, _ in theme.styleTitles() }
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottom }
+        if !typing { bottom.padding(.top, 4) }
+        }
+        .background(Backdrop(image: theme.data.background_image))
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
         .overlay { StickerLayer(player: false).ignoresSafeArea() }
         .tint(theme.accent)
         .foregroundStyle(theme.text)

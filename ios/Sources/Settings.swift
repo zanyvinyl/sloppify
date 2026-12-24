@@ -138,6 +138,7 @@ struct SettingsView: View {
                     }
                     if !note.isEmpty { Text(note).foregroundStyle(theme.muted) }
                 }
+                .listRowBackground(theme.card)
             }
             if show("stickers arrange add move") {
                 Section("stickers") {
@@ -146,6 +147,7 @@ struct SettingsView: View {
                     Button(theme.arranging ? "done arranging" : "arrange stickers") { theme.arranging.toggle() }
                     Text("drag to move, pinch to resize, twist to rotate. player stickers are arranged on the player").font(theme.font(12)).foregroundStyle(theme.muted)
                 }
+                .listRowBackground(theme.card)
             }
             if show("song server address password connect") {
                 Section("song server") {
@@ -155,6 +157,7 @@ struct SettingsView: View {
                     Button("connect") { Task { await library.sync() } }
                     if !library.status.isEmpty { Text(library.status).foregroundStyle(theme.muted) }
                 }
+                .listRowBackground(theme.card)
             }
             if show("last.fm scrobble username api key secret sign in profile") {
                 Section("last.fm") {
@@ -167,6 +170,7 @@ struct SettingsView: View {
                     Toggle("scrobble", isOn: $lastfm.scrobbling)
                     if !lastfm.message.isEmpty { Text(lastfm.message).foregroundStyle(theme.muted) }
                 }
+                .listRowBackground(theme.card)
             }
             if show("haptic vibration dynamic island live activity animated cover lock screen") {
                 Section("phone") {
@@ -174,6 +178,7 @@ struct SettingsView: View {
                     Toggle("Dynamic Island and lyrics card", isOn: $island).onChange(of: island) { _, _ in player.island() }
                     Toggle("animated album covers", isOn: $animated)
                 }
+                .listRowBackground(theme.card)
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -231,12 +236,14 @@ struct FontPickerView: View {
     var body: some View {
         let families = UIFont.familyNames.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
         List {
-            row("system", "")
+            row("system", "").listRowBackground(Color.clear)
             row("Montserrat", "Montserrat-Regular")
             if let file = theme.data.fontFile, let own = Theme.register(file) { row("\(own) (yours)", own) }
             ForEach(families, id: \.self) { row($0, UIFont.fontNames(forFamilyName: $0).first ?? $0) }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search fonts")
+        .scrollContentBackground(.hidden)
+        .background(Backdrop(image: theme.data.background_image))
         .navigationTitle("font")
     }
 
