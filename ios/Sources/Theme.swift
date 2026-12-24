@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 /// A picture on top of the app. Positions are fractions of the screen, set by dragging on the phone.
@@ -22,7 +23,10 @@ struct ThemeData: Codable, Equatable {
     var text = [255, 255, 255]
     var muted = [179, 179, 179]
     var rounding: Double = 6
-    var montserrat = true
+    /// nil = Montserrat, "" = the system font, otherwise a font's name
+    var font: String? = nil
+    /// the file of an imported font, so it can be loaded again at the next launch
+    var fontFile: String? = nil
     var dynamicAccent = false
     var background_image = ""
     var player_image = ""
@@ -66,14 +70,61 @@ final class Theme: ObservableObject {
         return (b[0] * 299 + b[1] * 587 + b[2] * 114) / 1000 < 128
     }
 
+    var fontName: String { data.font ?? "Montserrat-Regular" }
+
     func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        data.montserrat ? Font.custom("Montserrat-Regular", size: size).weight(weight) : Font.system(size: size, weight: weight)
+        fontName.isEmpty ? Font.system(size: size, weight: weight) : Font.custom(fontName, size: size).weight(weight)
+    }
+
+    /// makes a font file usable and returns its name
+    static func register(_ file: String) -> String? {
+        let url = assets.appendingPathComponent(file)
+        guard let provider = CGDataProvider(url: url as CFURL), let font = CGFont(provider), let name = font.postScriptName as String? else { return nil }
+        // fails harmlessly when it is already loaded
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        return name
+    }
+
+    private func useFont(_ bytes: Data, name: String, in t: inout ThemeData) -> Bool {
+        let file = addPicture(bytes, name: name)
+        guard let font = Self.register(file) else { return false }
+        t.font = font
+        t.fontFile = file
+        return true
+    }
+
+    func importFont(_ url: URL) -> String {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var t = data
+        guard let bytes = try? Data(contentsOf: url), useFont(bytes, name: url.lastPathComponent, in: &t) else { return "that is not a font iOS can use (try .ttf or .otf)" }
+        data = t
+        return "using \(t.font ?? "")"
+    }
+
+    /// the navigation titles do not follow the environment font
+    func styleTitles() {
+        let bar = UINavigationBar.appearance()
+        if let big = UIFont(name: fontName, size: 32), let small = UIFont(name: fontName, size: 17) {
+            bar.largeTitleTextAttributes = [.font: big]
+            bar.titleTextAttributes = [.font: small]
+        } else {
+            bar.largeTitleTextAttributes = nil
+            bar.titleTextAttributes = nil
+        }
+    }
+
+    init() {
+        if let file = data.fontFile { _ = Self.register(file) }
+        styleTitles()
     }
 
     func apply(_ preset: ThemeData) {
         var p = preset
         p.stickers = data.stickers
         p.icons = data.icons
+        p.font = data.font
+        p.fontFile = data.fontFile
         data = p
     }
 
@@ -99,7 +150,7 @@ final class Theme: ObservableObject {
         return "imported \(icons.count) icons"
     }
 
-    /// Reads a .zcfg made by the desktop app: colours, pictures and stickers carry over; window layout does not.
+    /// Reads a .zcfg made by the desktop app: colours, fonts, icons and pictures carry over; window layout and stickers do not.
     func importZcfg(_ url: URL) -> String {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -125,29 +176,27 @@ final class Theme: ObservableObject {
         t.text = rgb("text", t.text)
         t.muted = rgb("muted", t.muted)
         t.rounding = (p["rounding"] as? NSNumber)?.doubleValue ?? t.rounding
-        t.montserrat = (p["font_path"] as? String ?? "@montserrat") == "@montserrat"
+        let path = p["font_path"] as? String ?? "@montserrat"
+        var note = ""
+        if path == "" || path == "@builtin" {
+            t.font = ""
+        } else if path != "@montserrat" {
+            // a custom font travels inside the .zcfg
+            let ok = files[String(path.dropFirst())].map { useFont($0, name: (path as NSString).lastPathComponent, in: &t) } ?? false
+            if !ok { note = " (its font could not be loaded)" }
+        }
         t.dynamicAccent = p["dynamic_accent"] as? Bool ?? false
         t.background_image = picture(p["bg_path"])
         let fs = p["fs"] as? [String: Any]
         t.player_image = picture(fs?["bg_path"])
         t.dim = (fs?["bg_dim"] as? NSNumber)?.doubleValue ?? t.dim
-        for (list, player) in [(p["stickers"], false), (fs?["stickers"], true)] {
-            for s in list as? [[String: Any]] ?? [] where (s["kind"] as? String ?? "image") == "image" {
-                let file = picture(s["path"])
-                if file.isEmpty { continue }
-                func n(_ k: String, _ d: Double) -> Double { (s[k] as? NSNumber)?.doubleValue ?? d }
-                // desktop positions make no sense on a tall screen: keep them as a starting point, on screen
-                t.stickers.append(Sticker(file: file, x: min(max(n("x", 0.8), 0.1), 0.9), y: min(max(n("y", 0.15), 0.1), 0.85),
-                                          scale: min(max(n("scale", 1), 0.2), 2), rotation: n("rotation", 0), opacity: n("opacity", 1), player: player))
-            }
-        }
         let icons = (p["icons"] as? [String: String] ?? [:]).compactMapValues { v -> String? in
             let f = picture(v)
             return f.isEmpty ? nil : f
         }
         t.icons = icons.isEmpty ? data.icons : icons
         data = t
-        return "imported \(t.name)"
+        return "imported \(t.name)" + note
     }
 }
 

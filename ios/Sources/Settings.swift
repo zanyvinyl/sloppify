@@ -85,7 +85,8 @@ struct SettingsView: View {
     @State private var photoFor = 0
     @State private var picking = false
     @State private var note = ""
-    @State private var icons = false
+    /// what the file picker is for: 0 theme, 1 icon pack, 2 font
+    @State private var kind = 0
 
     /// search shows only the sections whose words match
     private func show(_ words: String) -> Bool {
@@ -105,8 +106,8 @@ struct SettingsView: View {
                         ForEach(Theme.presets, id: \.name) { Text($0.name).tag($0.name) }
                         if !Theme.presets.contains(where: { $0.name == theme.data.name }) { Text(theme.data.name).tag(theme.data.name) }
                     }
-                    Button("import a .zcfg") { icons = false; importing = true }
-                    Button("import a .zico icon pack") { icons = true; importing = true }
+                    Button("import a .zcfg") { kind = 0; importing = true }
+                    Button("import a .zico icon pack") { kind = 1; importing = true }
                     if theme.data.icons != nil { Button("default icons", role: .destructive) { theme.data.icons = nil } }
                     color("accent", \.accent)
                     color("background", \.background)
@@ -114,7 +115,12 @@ struct SettingsView: View {
                     color("text", \.text)
                     color("secondary text", \.muted)
                     Toggle("colours from the album cover", isOn: $theme.data.dynamicAccent)
-                    Toggle("Montserrat font", isOn: $theme.data.montserrat)
+                    NavigationLink {
+                        FontPickerView()
+                    } label: {
+                        LabeledContent("font", value: theme.fontName.isEmpty ? "system" : theme.fontName)
+                    }
+                    Button("import a font file") { kind = 2; importing = true }
                     Button("background picture") { photoFor = 0; picking = true }
                     Button("player picture") { photoFor = 1; picking = true }
                     if !theme.data.background_image.isEmpty || !theme.data.player_image.isEmpty {
@@ -168,7 +174,7 @@ struct SettingsView: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search settings")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {
-                note = icons ? theme.importZico(u) : theme.importZcfg(u)
+                note = kind == 1 ? theme.importZico(u) : kind == 2 ? theme.importFont(u) : theme.importZcfg(u)
                 Haptic.done()
             }
         }
@@ -206,5 +212,37 @@ struct SettingsView: View {
                 UIColor(c).getRed(&r, green: &g, blue: &b, alpha: &a)
                 theme.data[keyPath: key] = [r, g, b].map { Int(min(max($0, 0), 1) * 255) }
             }), supportsOpacity: false)
+    }
+}
+
+struct FontPickerView: View {
+    @EnvironmentObject var theme: Theme
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        let families = UIFont.familyNames.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+        List {
+            row("system", "")
+            row("Montserrat", "Montserrat-Regular")
+            if let file = theme.data.fontFile, let own = Theme.register(file) { row("\(own) (yours)", own) }
+            ForEach(families, id: \.self) { row($0, UIFont.fontNames(forFamilyName: $0).first ?? $0) }
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search fonts")
+        .navigationTitle("font")
+    }
+
+    private func row(_ label: String, _ name: String) -> some View {
+        Button {
+            theme.data.font = name
+            Haptic.tap()
+            dismiss()
+        } label: {
+            HStack {
+                Text(label).font(name.isEmpty ? .system(size: 17) : .custom(name, size: 17))
+                Spacer()
+                if theme.fontName == name { Image(systemName: "checkmark") }
+            }
+        }
     }
 }

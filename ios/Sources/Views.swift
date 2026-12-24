@@ -30,6 +30,8 @@ struct RootView: View {
                         .scrollContentBackground(.hidden)
                         .background(Backdrop(image: theme.data.background_image))
                 }
+                // titles only pick up a new font when their bar is rebuilt
+                .id(t == .settings ? "" : theme.fontName)
                 .opacity(tab == t ? 1 : 0)
                 .offset(y: tab == t ? 0 : 12)
                 .allowsHitTesting(tab == t)
@@ -37,6 +39,7 @@ struct RootView: View {
             }
         }
         .animation(.easeOut(duration: 0.22), value: tab)
+        .onChange(of: theme.fontName) { _, _ in theme.styleTitles() }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottom }
         .overlay { StickerLayer(player: false).ignoresSafeArea() }
         .tint(theme.accent)
