@@ -1,0 +1,30 @@
+name: ios
+on:
+  workflow_dispatch:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+jobs:
+  ipa:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: generate the Xcode project
+        run: brew install xcodegen && cd ios && xcodegen generate
+      - name: build (unsigned)
+        run: |
+          cd ios
+          set -o pipefail
+          xcodebuild -project sloppify.xcodeproj -scheme sloppify -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: show errors
+        if: failure()
+        run: grep -E "error:" ios/build.log | sort -u | head -60
+      - name: pack the ipa
+        run: |
+          cd ios
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/sloppify.app Payload/
+          zip -qry ../sloppify.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sloppify-ipa
+          path: sloppify.ipa

@@ -1,0 +1,17 @@
+# sloppify for iPhone and iPad
+
+A native SwiftUI version. It plays files from your phone and from the desktop app's song server,
+imports desktop `.zcfg` themes, and adds Dynamic Island, a lyrics card and animated lock screen covers.
+
+## Getting the .ipa
+
+On GitHub: **Actions → ios → Run workflow**, then download `sloppify-ipa` from the finished run.
+The .ipa is unsigned: install it with Sideloadly or AltStore, which sign it with your own Apple ID
+(a free Apple ID needs a refresh every 7 days).
+
+On a Mac with Xcode: `brew install xcodegen && cd ios && xcodegen generate && open sloppify.xcodeproj`.
+
+## Notes
+
+- iOS 17 or newer. Animated lock screen covers need iOS 26.
+- OGG files are not supported by iOS.
