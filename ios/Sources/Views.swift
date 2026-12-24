@@ -121,9 +121,9 @@ struct MiniPlayer: View {
                 Text(player.loading ? "loading…" : player.current?.artist ?? "").font(theme.font(12)).foregroundStyle(theme.muted).lineLimit(1)
             }
             Spacer()
-            Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").font(.title2).frame(width: 44, height: 44) }
+            Button { player.toggle() } label: { Icon(name: player.playing ? "pause" : "play", system: player.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44) }
                 .buttonStyle(Press())
-            Button { player.next() } label: { Image(systemName: "forward.fill").font(.title3).frame(width: 44, height: 44) }
+            Button { player.next() } label: { Icon(name: "next", system: "forward.fill", size: 20).frame(width: 44, height: 44) }
                 .buttonStyle(Press())
         }
         .padding(8)
@@ -269,6 +269,8 @@ struct TrackMenu: View {
     let track: Track
     var playlist: UUID? = nil
     @State var importing = false // not private: the init is used from other files
+    @State var info = false
+    @State var maker = false
 
     var body: some View {
         List {
@@ -303,6 +305,14 @@ struct TrackMenu: View {
                     dismiss()
                 }
             }
+            MenuRow(title: library.stat(track.id).liked ? "unlike" : "like", icon: library.stat(track.id).liked ? "heart.fill" : "heart") {
+                library.change(track.id) { $0.liked.toggle() }
+            }
+            MenuRow(title: library.stat(track.id).hidden ? "private: on (not scrobbled)" : "private: off", icon: "eye.slash") {
+                library.change(track.id) { $0.hidden.toggle() }
+            }
+            MenuRow(title: "song info", icon: "info.circle") { info = true }
+            MenuRow(title: "make lyrics", icon: "pencil.and.list.clipboard") { maker = true }
             MenuRow(title: "use my own lyrics file", icon: "quote.bubble") { importing = true }
             if track.isRemote {
                 MenuRow(title: "download for offline", icon: "arrow.down.circle") {
@@ -324,6 +334,8 @@ struct TrackMenu: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(theme.background)
+        .sheet(isPresented: $info) { SongInfoView(track: track) }
+        .fullScreenCover(isPresented: $maker) { LyricMakerView(track: track) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {
                 Lyrics.importFile(u, for: track)
@@ -377,6 +389,7 @@ struct LibraryView: View {
     @State private var section = 0
     @State private var importing = false
     @State private var folder = false
+    @State private var youtube = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -392,10 +405,12 @@ struct LibraryView: View {
             content
         }
         .navigationTitle("sloppify")
+        .navigationDestination(isPresented: $youtube) { DownloadView() }
         .toolbar {
             Menu {
                 Button("add song files") { folder = false; importing = true }
                 Button("add a folder") { folder = true; importing = true }
+                Button("youtube downloader") { youtube = true }
                 Button("refresh") { Task { await library.scan(); await library.sync() } }
             } label: {
                 Image(systemName: "plus")
@@ -496,6 +511,12 @@ struct PlaylistsView: View {
 
     var body: some View {
         List {
+            NavigationLink { TrackList(title: "liked songs", tracks: library.liked) } label: { Label("liked songs", systemImage: "heart.fill") }
+                .listRowBackground(Color.clear)
+            NavigationLink { TrackList(title: "most played", tracks: library.mostPlayed) } label: { Label("most played", systemImage: "chart.bar.fill") }
+                .listRowBackground(Color.clear)
+            NavigationLink { DownloadView() } label: { Label("youtube downloader", systemImage: "arrow.down.circle") }
+                .listRowBackground(Color.clear)
             ForEach(library.playlists) { p in
                 NavigationLink {
                     PlaylistDetail(id: p.id)

@@ -124,6 +124,11 @@ struct Lyrics {
         return fallback
     }
 
+    static func saveOwn(_ text: String, for t: Track) {
+        let dir = Store.make(Store.support.appendingPathComponent("lyrics"))
+        try? text.write(to: dir.appendingPathComponent(Store.key(t.id + t.title) + ".manual"), atomically: true, encoding: .utf8)
+    }
+
     static func importFile(_ url: URL, for t: Track) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }

@@ -8,7 +8,7 @@ struct SloppifyWidgets: WidgetBundle {
     var body: some Widget { PlayingActivity() }
 }
 
-private func accentColor(_ a: [Int]) -> Color {
+private func coverTint(_ a: [Int]) -> Color {
     a.count == 3 ? Color(red: Double(a[0]) / 255, green: Double(a[1]) / 255, blue: Double(a[2]) / 255) : .orange
 }
 
@@ -46,7 +46,7 @@ private struct Progress: View {
     var body: some View {
         if s.playing && s.end > s.start {
             ProgressView(timerInterval: s.start...s.end, countsDown: false, label: { EmptyView() }, currentValueLabel: { EmptyView() })
-                .tint(accentColor(s.accent))
+                .tint(coverTint(s.accent))
         }
     }
 }
@@ -82,7 +82,7 @@ struct PlayingActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 8) {
-                        if !s.lyric.isEmpty { Text(s.lyric).font(.subheadline.bold()).foregroundStyle(accentColor(s.accent)).lineLimit(2) }
+                        if !s.lyric.isEmpty { Text(s.lyric).font(.subheadline.bold()).foregroundStyle(coverTint(s.accent)).lineLimit(2) }
                         Progress(s: s)
                         Buttons(playing: s.playing)
                     }
@@ -90,7 +90,7 @@ struct PlayingActivity: Widget {
             } compactLeading: {
                 Thumb(data: s.thumb, side: 22)
             } compactTrailing: {
-                Image(systemName: s.playing ? "waveform" : "pause.fill").foregroundStyle(accentColor(s.accent))
+                Image(systemName: s.playing ? "waveform" : "pause.fill").foregroundStyle(coverTint(s.accent))
             } minimal: {
                 Thumb(data: s.thumb, side: 22)
             }

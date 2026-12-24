@@ -28,6 +28,8 @@ struct ThemeData: Codable, Equatable {
     var player_image = ""
     var dim: Double = 0.45
     var stickers: [Sticker] = []
+    /// pictures from an icon pack, by the desktop app's icon names (optional so older saved themes load)
+    var icons: [String: String]? = nil
 }
 
 @MainActor
@@ -71,6 +73,7 @@ final class Theme: ObservableObject {
     func apply(_ preset: ThemeData) {
         var p = preset
         p.stickers = data.stickers
+        p.icons = data.icons
         data = p
     }
 
@@ -78,6 +81,22 @@ final class Theme: ObservableObject {
         let file = UUID().uuidString.prefix(8) + "_" + name
         try? bytes.write(to: Self.assets.appendingPathComponent(String(file)))
         return String(file)
+    }
+
+    /// Reads a .zico icon pack: the pictures under icons/, named after the button they replace.
+    func importZico(_ url: URL) -> String {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let raw = try? Data(contentsOf: url) else { return "cannot read that file" }
+        let files = Zip.entries(raw)
+        guard files["pack.json"] != nil else { return "not an icon pack" }
+        var icons: [String: String] = [:]
+        for (name, bytes) in files where name.hasPrefix("icons/") && UIImage(data: bytes) != nil {
+            let file = (name as NSString).lastPathComponent
+            icons[(file as NSString).deletingPathExtension] = addPicture(bytes, name: file)
+        }
+        data.icons = icons
+        return "imported \(icons.count) icons"
     }
 
     /// Reads a .zcfg made by the desktop app: colours, pictures and stickers carry over; window layout does not.
@@ -122,6 +141,11 @@ final class Theme: ObservableObject {
                                           scale: min(max(n("scale", 1), 0.2), 2), rotation: n("rotation", 0), opacity: n("opacity", 1), player: player))
             }
         }
+        let icons = (p["icons"] as? [String: String] ?? [:]).compactMapValues { v -> String? in
+            let f = picture(v)
+            return f.isEmpty ? nil : f
+        }
+        t.icons = icons.isEmpty ? data.icons : icons
         data = t
         return "imported \(t.name)"
     }

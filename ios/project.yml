@@ -9,6 +9,10 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     MARKETING_VERSION: "0.6.0"
     CURRENT_PROJECT_VERSION: "1"
+packages:
+  YouTubeKit:
+    url: https://github.com/alexeichhorn/YouTubeKit
+    branch: main
 targets:
   sloppify:
     type: application
@@ -17,6 +21,7 @@ targets:
     sources: [Sources, Shared, Resources]
     dependencies:
       - target: SloppifyWidget
+      - package: YouTubeKit
     info:
       path: Info.plist
       properties:

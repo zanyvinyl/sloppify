@@ -28,6 +28,13 @@ struct Playlist: Codable, Identifiable {
     var tracks: [String] = []
 }
 
+struct Stat: Codable {
+    var plays = 0
+    var last: Date?
+    var liked = false
+    var hidden = false
+}
+
 @MainActor
 final class Library: ObservableObject {
     static let audio = ["mp3", "flac", "m4a", "aac", "wav", "aif", "aiff", "caf"]
@@ -38,6 +45,17 @@ final class Library: ObservableObject {
     @Published var server: String = UserDefaults.standard.string(forKey: "server") ?? ""
     @Published var password: String = UserDefaults.standard.string(forKey: "password") ?? ""
     @Published var status = ""
+    /// play counts, likes and "private" songs, by track id
+    @Published var stats: [String: Stat] = Store.load("stats.json", [:]) { didSet { Store.save("stats.json", stats) } }
+
+    func stat(_ id: String) -> Stat { stats[id] ?? Stat() }
+    func change(_ id: String, _ edit: (inout Stat) -> Void) {
+        var s = stat(id)
+        edit(&s)
+        stats[id] = s
+    }
+    var liked: [Track] { all.filter { stat($0.id).liked } }
+    var mostPlayed: [Track] { all.filter { stat($0.id).plays > 0 }.sorted { stat($0.id).plays > stat($1.id).plays } }
     @Published var busy = false
 
     var all: [Track] {

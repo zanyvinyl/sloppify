@@ -85,6 +85,7 @@ struct SettingsView: View {
     @State private var photoFor = 0
     @State private var picking = false
     @State private var note = ""
+    @State private var icons = false
 
     /// search shows only the sections whose words match
     private func show(_ words: String) -> Bool {
@@ -104,7 +105,9 @@ struct SettingsView: View {
                         ForEach(Theme.presets, id: \.name) { Text($0.name).tag($0.name) }
                         if !Theme.presets.contains(where: { $0.name == theme.data.name }) { Text(theme.data.name).tag(theme.data.name) }
                     }
-                    Button("import a .zcfg") { importing = true }
+                    Button("import a .zcfg") { icons = false; importing = true }
+                    Button("import a .zico icon pack") { icons = true; importing = true }
+                    if theme.data.icons != nil { Button("default icons", role: .destructive) { theme.data.icons = nil } }
                     color("accent", \.accent)
                     color("background", \.background)
                     color("bars", \.panel)
@@ -165,7 +168,7 @@ struct SettingsView: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search settings")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {
-                note = theme.importZcfg(u)
+                note = icons ? theme.importZico(u) : theme.importZcfg(u)
                 Haptic.done()
             }
         }

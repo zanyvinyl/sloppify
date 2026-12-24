@@ -205,7 +205,7 @@ final class Player: ObservableObject {
             }
             publish()
             island()
-            Task { await lastfm.nowPlaying(t) }
+            if !library.stat(t.id).hidden { Task { await lastfm.nowPlaying(t) } }
             // the next server song is fetched ahead so there is no wait
             if let n = queue.first, n.isRemote { Task { _ = await library.fetch(n) } }
             Task {
@@ -251,7 +251,11 @@ final class Player: ObservableObject {
         if !scrobbled, duration >= 30, listened >= min(duration * 0.5, 240), let c = current {
             scrobbled = true
             let at = started
-            Task { await lastfm.scrobble(c, started: at) }
+            library.change(c.id) {
+                $0.plays += 1
+                $0.last = Date()
+            }
+            if !library.stat(c.id).hidden { Task { await lastfm.scrobble(c, started: at) } }
         }
         if let l = lyrics, l.synced {
             let line = l.index(at: t).map { l.lines[$0].text } ?? ""

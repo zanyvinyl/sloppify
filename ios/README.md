@@ -1,7 +1,7 @@
 # sloppify for iPhone and iPad
 
 A native SwiftUI version. It plays files from your phone and from the desktop app's song server,
-imports desktop `.zcfg` themes, and adds Dynamic Island, a lyrics card and animated lock screen covers.
+imports desktop `.zcfg` themes and `.zico` icon packs, downloads from YouTube, and adds Dynamic Island, a lyrics card and animated lock screen covers.
 
 ## Getting the .ipa
 

@@ -161,38 +161,36 @@ struct NowPlayingView: View {
             Scrubber(accent: accent)
             if !player.error.isEmpty { Text(player.error).font(theme.font(12)).foregroundStyle(.red) }
             HStack {
-                button("shuffle", 20, player.shuffle) { player.toggleShuffle() }
+                button("shuffle", "shuffle", 20, player.shuffle) { player.toggleShuffle() }
                 Spacer()
-                button("backward.fill", 30) { player.previous() }
+                button("prev", "backward.fill", 30) { player.previous() }
                 Spacer()
                 Button { player.toggle() } label: {
-                    Image(systemName: player.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 34))
-                        .contentTransition(.symbolEffect(.replace))
+                    Icon(name: player.playing ? "pause" : "play", system: player.playing ? "pause.fill" : "play.fill", size: 34)
                         .frame(width: 76, height: 76)
                         .background(.white.opacity(0.18), in: Circle())
                         .overlay { if player.loading { ProgressView().controlSize(.large) } }
                 }
                 .buttonStyle(Press())
                 Spacer()
-                button("forward.fill", 30) { player.next() }
+                button("next", "forward.fill", 30) { player.next() }
                 Spacer()
-                button(player.repeatMode == 2 ? "repeat.1" : "repeat", 20, player.repeatMode > 0) { player.repeatMode = (player.repeatMode + 1) % 3 }
+                button(player.repeatMode == 2 ? "repeat_one" : "repeat", player.repeatMode == 2 ? "repeat.1" : "repeat", 20, player.repeatMode > 0) { player.repeatMode = (player.repeatMode + 1) % 3 }
             }
             HStack {
-                button("quote.bubble", 20, showLyrics) { showLyrics.toggle() }
+                button("lyrics", "quote.bubble", 20, showLyrics) { showLyrics.toggle() }
                 Spacer()
                 RoutePicker().frame(width: 44, height: 44)
                 Spacer()
-                button("list.bullet", 20) { showQueue = true }
+                button("queue", "list.bullet", 20) { showQueue = true }
             }
             .padding(.horizontal, 30)
         }
     }
 
-    private func button(_ icon: String, _ size: CGFloat, _ lit: Bool = false, _ action: @escaping () -> Void) -> some View {
+    private func button(_ name: String, _ icon: String, _ size: CGFloat, _ lit: Bool = false, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.system(size: size)).frame(width: 44, height: 44).foregroundStyle(lit ? accent : .white)
+            Icon(name: name, system: icon, size: size).frame(width: 44, height: 44).foregroundStyle(lit ? accent : .white)
         }
         .buttonStyle(Press())
     }
