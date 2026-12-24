@@ -7,7 +7,7 @@ jobs:
   ipa:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: generate the Xcode project
         run: brew install xcodegen && cd ios && xcodegen generate
       - name: build (unsigned)
@@ -24,7 +24,7 @@ jobs:
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/sloppify.app Payload/
           zip -qry ../sloppify.ipa Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sloppify-ipa
           path: sloppify.ipa
