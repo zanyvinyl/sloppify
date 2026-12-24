@@ -54,21 +54,17 @@ private struct Progress: View {
 struct PlayingActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PlayingAttributes.self) { context in
+            // the system's own player sits right above, so this card is just the lyric line
             let s = context.state
-            VStack(spacing: 8) {
-                HStack(spacing: 12) {
-                    Thumb(data: s.thumb, side: 52)
-                    VStack(alignment: .leading) {
-                        Text(s.title).font(.headline).lineLimit(1)
-                        Text(s.lyric.isEmpty ? s.artist : s.lyric).font(.subheadline).foregroundStyle(s.lyric.isEmpty ? .secondary : .primary).lineLimit(2)
-                    }
-                    Spacer()
-                }
-                Progress(s: s)
-                Buttons(playing: s.playing)
-            }
-            .padding()
-            .activityBackgroundTint(Color.black.opacity(0.7))
+            Text(s.lyric.isEmpty ? "♪" : s.lyric)
+                .font(.title3.bold())
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .contentTransition(.opacity)
+                .frame(maxWidth: .infinity)
+                .padding()
+                .activityBackgroundTint(Color.black.opacity(0.7))
         } dynamicIsland: { context in
             let s = context.state
             return DynamicIsland {

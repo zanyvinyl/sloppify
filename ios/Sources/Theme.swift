@@ -25,6 +25,13 @@ struct ThemeData: Codable, Equatable {
     var rounding: Double = 6
     /// nil = Montserrat, "" = the system font, otherwise a font's name
     var font: String? = nil
+    // appearance editor (optional so themes saved earlier still load)
+    var blur: Double? = nil
+    var coverBackground: Bool? = nil
+    var barOpacity: Double? = nil
+    var playerBlur: Double? = nil
+    var playerDim: Double? = nil
+    var videoBlur: Double? = nil
     /// the file of an imported font, so it can be loaded again at the next launch
     var fontFile: String? = nil
     var dynamicAccent = false
@@ -189,7 +196,13 @@ final class Theme: ObservableObject {
         t.background_image = picture(p["bg_path"])
         let fs = p["fs"] as? [String: Any]
         t.player_image = picture(fs?["bg_path"])
-        t.dim = (fs?["bg_dim"] as? NSNumber)?.doubleValue ?? t.dim
+        func number(_ d: [String: Any]?, _ k: String) -> Double? { (d?[k] as? NSNumber)?.doubleValue }
+        t.dim = number(p, "bg_dim") ?? t.dim
+        t.blur = number(p, "bg_blur").map { min(max($0, 0), 60) }
+        t.coverBackground = p["bg_cover"] as? Bool
+        t.playerDim = number(fs, "bg_dim")
+        t.playerBlur = number(fs, "bg_blur").map { min(max($0, 0), 80) }
+        t.videoBlur = number(fs, "anim_blur").map { min(max($0, 0), 60) }
         let icons = (p["icons"] as? [String: String] ?? [:]).compactMapValues { v -> String? in
             let f = picture(v)
             return f.isEmpty ? nil : f

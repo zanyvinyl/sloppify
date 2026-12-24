@@ -89,7 +89,7 @@ struct RootView: View {
                 }
             }
             .padding(.top, 6)
-            .background(theme.panel.opacity(0.92), ignoresSafeAreaEdges: .bottom)
+            .background(theme.panel.opacity(theme.data.barOpacity ?? 0.92), ignoresSafeAreaEdges: .bottom)
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: player.current != nil)
     }
@@ -97,12 +97,15 @@ struct RootView: View {
 
 struct Backdrop: View {
     @EnvironmentObject var theme: Theme
+    @EnvironmentObject var player: Player
     let image: String
     var body: some View {
         ZStack {
             theme.background
-            if let img = Theme.image(image) {
-                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped()
+            if let img = (theme.data.coverBackground == true ? player.cover : nil) ?? Theme.image(image) {
+                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }
+                    .blur(radius: theme.data.blur ?? 0, opaque: true)
+                    .clipped()
                 theme.background.opacity(theme.data.dim)
             }
         }

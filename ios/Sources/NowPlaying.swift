@@ -43,6 +43,7 @@ struct NowPlayingView: View {
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var menu = false
+    @State private var look = false
 
     var accent: Color { theme.data.dynamicAccent ? player.coverColor ?? theme.accent : theme.accent }
 
@@ -104,6 +105,7 @@ struct NowPlayingView: View {
                 }
         )
         .sheet(isPresented: $showQueue) { QueueView() }
+        .sheet(isPresented: $look) { AppearanceView(forPlayer: true) }
         .sheet(isPresented: $menu) { if let t = player.current { TrackMenu(track: t) } }
         .statusBarHidden(true)
     }
@@ -113,14 +115,16 @@ struct NowPlayingView: View {
             Color.black
             if let video, phase == .active {
                 Color.clear.overlay { LoopingVideo(url: video) }.clipped()
-                    .blur(radius: fill ? 0 : 40)
+                    .blur(radius: theme.data.videoBlur ?? (fill ? 0 : 40), opaque: true)
                     .id(video)
             } else if let img = Theme.image(theme.data.player_image) {
-                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped()
+                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }
+                    .blur(radius: theme.data.playerBlur ?? 0, opaque: true)
+                    .clipped()
             } else if let img = player.cover {
-                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.clipped().blur(radius: 60)
+                Color.clear.overlay { Image(uiImage: img).resizable().scaledToFill() }.blur(radius: theme.data.playerBlur ?? 60, opaque: true).clipped()
             }
-            LinearGradient(colors: [.black.opacity(fill ? 0.1 : theme.data.dim), .black.opacity(0.75)], startPoint: .center, endPoint: .bottom)
+            LinearGradient(colors: [.black.opacity(theme.data.playerDim ?? (fill ? 0.1 : theme.data.dim)), .black.opacity(0.75)], startPoint: .center, endPoint: .bottom)
             if !fill { Color.black.opacity(0.2) }
         }
         .ignoresSafeArea()
@@ -181,6 +185,8 @@ struct NowPlayingView: View {
                 button("lyrics", "quote.bubble", 20, showLyrics) { showLyrics.toggle() }
                 Spacer()
                 RoutePicker().frame(width: 44, height: 44)
+                Spacer()
+                button("edit", "slider.horizontal.3", 20) { look = true }
                 Spacer()
                 button("queue", "list.bullet", 20) { showQueue = true }
             }

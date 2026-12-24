@@ -80,6 +80,7 @@ struct SettingsView: View {
     @AppStorage("island") private var island = true
     @AppStorage("animated") private var animated = true
     @State private var query = ""
+    @State private var look = false
     @State private var importing = false
     @State private var photo: PhotosPickerItem?
     @State private var photoFor = 0
@@ -95,8 +96,14 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            if show("theme zcfg import colors accent font background preset cover") {
+            if show("theme appearance editor blur dim zcfg import colors accent font background preset cover") {
                 Section("theme") {
+                    Button {
+                        Haptic.tap()
+                        look = true
+                    } label: {
+                        Label("appearance editor (blur, darkness…)", systemImage: "slider.horizontal.3")
+                    }
                     Picker("preset", selection: Binding(get: { theme.data.name }, set: { n in
                         if let p = Theme.presets.first(where: { $0.name == n }) {
                             theme.apply(p)
@@ -171,6 +178,7 @@ struct SettingsView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("settings")
+        .sheet(isPresented: $look) { AppearanceView(forPlayer: false) }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search settings")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {
@@ -243,6 +251,62 @@ struct FontPickerView: View {
                 Spacer()
                 if theme.fontName == name { Image(systemName: "checkmark") }
             }
+        }
+    }
+}
+
+/// A half-height sheet, so the screen behind it shows every change as the slider moves.
+struct AppearanceView: View {
+    @EnvironmentObject var theme: Theme
+    let forPlayer: Bool
+
+    var body: some View {
+        Form {
+            if forPlayer {
+                Section("player") {
+                    slider("background blur", \.playerBlur, 60, 0...80)
+                    slider("moving cover blur", \.videoBlur, 0, 0...60)
+                    slider("darkness", \.playerDim, theme.data.dim, 0...0.9)
+                }
+            } else {
+                Section("background") {
+                    Toggle("use the album cover", isOn: Binding(get: { theme.data.coverBackground ?? false }, set: { theme.data.coverBackground = $0 }))
+                    slider("blur", \.blur, 0, 0...60)
+                    LabeledContent("darkness") { Slider(value: $theme.data.dim, in: 0...0.9) }
+                    Text("blur and darkness show on a background picture or the album cover").font(theme.font(12)).foregroundStyle(theme.muted)
+                }
+                Section("shape") {
+                    slider("bottom bar", \.barOpacity, 0.92, 0...1)
+                    LabeledContent("roundness") { Slider(value: $theme.data.rounding, in: 0...20) }
+                }
+            }
+            Button("reset these") {
+                if forPlayer {
+                    theme.data.playerBlur = nil
+                    theme.data.videoBlur = nil
+                    theme.data.playerDim = nil
+                } else {
+                    theme.data.blur = nil
+                    theme.data.coverBackground = nil
+                    theme.data.barOpacity = nil
+                    theme.data.dim = 0.45
+                    theme.data.rounding = 6
+                }
+                Haptic.done()
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .foregroundStyle(theme.text)
+        .tint(theme.accent)
+        .presentationDetents([.fraction(0.4), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(.thinMaterial)
+        .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.4)))
+    }
+
+    private func slider(_ label: String, _ key: WritableKeyPath<ThemeData, Double?>, _ fallback: Double, _ range: ClosedRange<Double>) -> some View {
+        LabeledContent(label) {
+            Slider(value: Binding(get: { theme.data[keyPath: key] ?? fallback }, set: { theme.data[keyPath: key] = $0 }), in: range)
         }
     }
 }

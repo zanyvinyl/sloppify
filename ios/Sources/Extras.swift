@@ -9,7 +9,9 @@ struct Icon: View {
 
     var body: some View {
         if let file = theme.data.icons?[name], let img = Theme.image(file) {
-            Image(uiImage: img).resizable().scaledToFit().frame(width: size * 1.2, height: size * 1.2)
+            // a one-colour icon takes the colour of the text around it, so it shows on dark and light alike
+            Image(uiImage: img).renderingMode(PlainIcons.check(file, img) ? .template : .original)
+                .resizable().scaledToFit().frame(width: size * 1.2, height: size * 1.2)
         } else {
             Image(systemName: system).font(.system(size: size))
         }
@@ -131,5 +133,48 @@ struct LyricMakerView: View {
         .foregroundStyle(theme.text)
         .tint(theme.accent)
         .interactiveDismissDisabled(stamping)
+    }
+}
+
+/// Tells single-colour icons (black on see-through, say) from colourful ones, which are left alone.
+@MainActor
+enum PlainIcons {
+    private static var known: [String: Bool] = [:]
+
+    static func check(_ file: String, _ image: UIImage) -> Bool {
+        if let k = known[file] { return k }
+        let plain = isPlain(image)
+        known[file] = plain
+        return plain
+    }
+
+    private static func isPlain(_ image: UIImage) -> Bool {
+        let side = 32
+        guard let cg = image.cgImage else { return false }
+        var px = [UInt8](repeating: 0, count: side * side * 4)
+        let drawn = px.withUnsafeMutableBytes { p -> Bool in
+            guard let c = CGContext(data: p.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            c.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else { return false }
+        var seeThrough = 0
+        var low = 255, high = 0
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let a = Int(px[i + 3])
+            if a < 40 {
+                seeThrough += 1
+                continue
+            }
+            if a < 200 { continue }
+            let rgb = [Int(px[i]), Int(px[i + 1]), Int(px[i + 2])].map { min($0 * 255 / a, 255) }
+            // any real colour means it is a colourful icon
+            if rgb.max()! - rgb.min()! > 30 { return false }
+            low = min(low, rgb[0])
+            high = max(high, rgb[0])
+        }
+        // it needs a see-through background, and one shade (not a black and white drawing)
+        return seeThrough > side * side / 20 && high - low < 90
     }
 }
