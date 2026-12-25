@@ -1,0 +1,44 @@
+name: android
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    # (not looked at for tags, so every release gets an apk)
+    paths: ["android/**", ".github/workflows/android.yml"]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.11.1"
+      - name: signing key
+        # with the secret set, every build is signed alike and installs over the last one
+        env:
+          KEY: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          if [ -n "$KEY" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$KEY" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+      - name: build
+        run: cd android && gradle --no-daemon assembleRelease
+      - name: name the apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk sloppify.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sloppify-apk
+          path: sloppify.apk
+      - name: attach the apk to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sloppify.apk
