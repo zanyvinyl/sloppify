@@ -77,7 +77,8 @@ struct SettingsView: View {
     @EnvironmentObject var player: Player
     @Environment(\.openURL) private var openURL
     @AppStorage("haptics") private var haptics = true
-    @AppStorage("island") private var island = true
+    @AppStorage("lyricsCard") private var island = false
+    @AppStorage("lockLyrics") private var lockLyrics = true
     @AppStorage("animated") private var animated = true
     @AppStorage("gapless") private var gapless = true
     @AppStorage("groupSeamless") private var groupSeamless = true
@@ -191,7 +192,8 @@ struct SettingsView: View {
                     Toggle("gapless playback", isOn: $gapless)
                     Toggle("no gap inside groups", isOn: $groupSeamless)
                     Toggle("haptics", isOn: $haptics)
-                    Toggle("Dynamic Island and lyrics card", isOn: $island).onChange(of: island) { _, _ in player.island() }
+                    Toggle("lyrics in the lock screen player", isOn: $lockLyrics).onChange(of: lockLyrics) { _, _ in player.refreshNowPlaying() }
+                    Toggle("separate card and island (can freeze)", isOn: $island).onChange(of: island) { _, _ in player.island() }
                     Toggle("animated album covers", isOn: $animated)
                     Picker("lock screen cover", selection: $lockArt) {
                         Text("moving, full screen").tag(0)

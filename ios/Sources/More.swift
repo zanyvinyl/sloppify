@@ -151,6 +151,17 @@ struct SweepLine: View {
         return out
     }
 
+    /// lit up to `done`, with a soft edge that starts off the left and leaves off the right,
+    /// so a word that has not begun is dim all over
+    private static func sweep(_ done: Double) -> LinearGradient {
+        let edge = done * 1.15
+        let dim = Color.white.opacity(0.35)
+        let stops: [Gradient.Stop] = done <= 0 ? [.init(color: dim, location: 0)]
+            : done >= 1 ? [.init(color: .white, location: 0)]
+            : [.init(color: .white, location: max(edge - 0.15, 0)), .init(color: dim, location: min(edge, 1))]
+        return LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
+    }
+
     var body: some View {
         TimelineView(.animation(paused: !player.playing)) { _ in
             let now = player.liveTime
@@ -159,9 +170,7 @@ struct SweepLine: View {
                     HStack(spacing: 0) {
                         ForEach(group, id: \.self) { w in
                             let done = min(max((now - w.t) / max(w.end - w.t, 0.05), 0), 1)
-                            Text(w.text).foregroundStyle(LinearGradient(
-                                stops: [.init(color: .white, location: done), .init(color: .white.opacity(0.35), location: min(done + 0.15, 1))],
-                                startPoint: .leading, endPoint: .trailing))
+                            Text(w.text).foregroundStyle(Self.sweep(done))
                         }
                     }
                 }

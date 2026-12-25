@@ -25,7 +25,11 @@ final class Player: ObservableObject {
     @Published var error = ""
 
     var useAnimated: Bool { UserDefaults.standard.object(forKey: "animated") as? Bool ?? true }
-    var useIsland: Bool { UserDefaults.standard.object(forKey: "island") as? Bool ?? true }
+    /// the separate Live Activity card: off unless asked for, since iOS may stop updating it
+    var useIsland: Bool { UserDefaults.standard.bool(forKey: "lyricsCard") }
+    /// the sung line takes the artist's place in the system's own player
+    private var lockLyrics: Bool { UserDefaults.standard.object(forKey: "lockLyrics") as? Bool ?? true }
+    private var subtitle: String { lockLyrics && !shownLyric.isEmpty ? shownLyric : current?.artist ?? "" }
 
     private let av: Deck
     private var source: [Track] = []
@@ -339,6 +343,7 @@ final class Player: ObservableObject {
             let line = l.index(at: t).map { l.lines[$0].text } ?? ""
             if line != shownLyric {
                 shownLyric = line
+                publishLyric()
                 island()
             }
         }
@@ -371,7 +376,7 @@ final class Player: ObservableObject {
         guard let t = current else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
-            MPMediaItemPropertyArtist: t.artist,
+            MPMediaItemPropertyArtist: subtitle,
             MPMediaItemPropertyAlbumTitle: t.album,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: time,
@@ -382,6 +387,14 @@ final class Player: ObservableObject {
             NowPlayingArt.addAnimated(to: &info, files: animated, preview: cover, id: t.artist + t.album,
                                       mode: UserDefaults.standard.integer(forKey: "lockArt"))
         }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// only the line and the position change, so the artwork is left as it is
+    private func publishLyric() {
+        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+        info[MPMediaItemPropertyArtist] = subtitle
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
