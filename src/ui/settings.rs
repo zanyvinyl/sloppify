@@ -313,6 +313,10 @@ impl App {
                 self.settings_dirty = true;
                 self.apply_server();
             }
+            if ui.checkbox(&mut self.settings.share_playlists, "share my playlists").on_hover_text("connected devices can download whole playlists, with covers and lyrics").changed() {
+                self.settings_dirty = true;
+                self.share_lists();
+            }
             let mut restart = false;
             let mut pw_edited = false;
             egui::Grid::new("server_grid").num_columns(2).show(ui, |ui| {
@@ -385,6 +389,22 @@ impl App {
                 }
             });
             ui.label(RichText::new(super::count(self.remote.len(), "remote song")).small().color(muted));
+            let mut get = None;
+            if !self.remote_lists.is_empty() {
+                ui.add_space(4.0);
+                ui.label("their playlists");
+                for (i, l) in self.remote_lists.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button("download").clicked() {
+                            get = Some(i);
+                        }
+                        ui.label(format!("{}  ({})", l.name, super::count(l.songs.len(), "song")));
+                    });
+                }
+            }
+            if let Some(i) = get {
+                self.download_playlist(i);
+            }
         });
         ui.add_space(8.0);
     }

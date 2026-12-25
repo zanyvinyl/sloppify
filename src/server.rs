@@ -15,6 +15,16 @@ use std::time::Duration;
 pub struct Shared {
     pub tracks: Vec<Track>,
     ids: HashMap<String, String>,
+    /// playlists offered to other devices (empty when the host does not share them)
+    pub lists: Vec<SharedList>,
+}
+
+#[derive(Clone)]
+pub struct SharedList {
+    pub name: String,
+    pub image: String,
+    /// song paths
+    pub tracks: Vec<String>,
 }
 
 impl Shared {
@@ -149,6 +159,36 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
             })
             .unwrap_or_default();
         return reply(&mut s, "200 OK", "application/json", serde_json::to_string(&list).unwrap_or_default().as_bytes());
+    }
+    if path == "/api/playlists" {
+        let list: Vec<_> = shared
+            .lock()
+            .map(|sh| {
+                sh.lists
+                    .iter()
+                    .map(|l| {
+                        // only songs that are shared are named, never their paths
+                        let songs: Vec<String> = l.tracks.iter().map(|p| id_of(p)).filter(|i| sh.ids.contains_key(i)).collect();
+                        json!({ "name": l.name, "image": !l.image.is_empty(), "songs": songs })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return reply(&mut s, "200 OK", "application/json", serde_json::to_string(&list).unwrap_or_default().as_bytes());
+    }
+    if let Some(n) = path.strip_prefix("/api/playlist_image/") {
+        let file = n.parse::<usize>().ok().and_then(|n| shared.lock().ok().and_then(|sh| sh.lists.get(n).map(|l| l.image.clone())));
+        return match file.filter(|f| !f.is_empty()).and_then(|f| std::fs::read(f).ok()) {
+            Some(b) => reply(&mut s, "200 OK", "application/octet-stream", &b),
+            None => reply(&mut s, "404 Not Found", "text/plain", b"no picture"),
+        };
+    }
+    if let Some(id) = path.strip_prefix("/api/lyrics/") {
+        let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());
+        return match file.and_then(|f| crate::lyrics::local(&f)) {
+            Some((ext, text)) => reply(&mut s, "200 OK", "application/json", json!({ "ext": ext, "text": text }).to_string().as_bytes()),
+            None => reply(&mut s, "404 Not Found", "text/plain", b"no lyrics"),
+        };
     }
     if let Some(id) = path.strip_prefix("/api/cover/") {
         let file = shared.lock().ok().and_then(|sh| sh.ids.get(id).cloned());

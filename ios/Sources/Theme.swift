@@ -237,11 +237,9 @@ private struct StickerView: View {
     @State private var turn = Angle.zero
 
     var body: some View {
-        if let img = Theme.image(sticker.file) {
+        if let film = Pictures.film(sticker.file) {
             let w = min(size.width, size.height) * 0.3 * sticker.scale * zoom
-            Image(uiImage: img)
-                .resizable()
-                .scaledToFit()
+            Picture(film: film)
                 .frame(width: w)
                 .opacity(sticker.opacity)
                 .rotationEffect(.degrees(sticker.rotation) + turn)

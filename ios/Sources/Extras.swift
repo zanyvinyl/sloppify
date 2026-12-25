@@ -8,10 +8,9 @@ struct Icon: View {
     var size: CGFloat = 22
 
     var body: some View {
-        if let file = theme.data.icons?[name], let img = Theme.image(file) {
+        if let file = theme.data.icons?[name], let film = Pictures.film(file) {
             // a one-colour icon takes the colour of the text around it, so it shows on dark and light alike
-            Image(uiImage: img).renderingMode(PlainIcons.check(file, img) ? .template : .original)
-                .resizable().scaledToFit().frame(width: size * 1.2, height: size * 1.2)
+            Picture(film: film, template: PlainIcons.check(file, film.frames[0])).frame(width: size * 1.2, height: size * 1.2)
         } else {
             Image(systemName: system).font(.system(size: size))
         }

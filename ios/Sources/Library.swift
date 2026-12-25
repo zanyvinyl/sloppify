@@ -26,6 +26,15 @@ struct Playlist: Codable, Identifiable {
     var id = UUID()
     var name: String
     var tracks: [String] = []
+    /// picture file (optional so playlists saved earlier still load)
+    var image: String? = nil
+}
+
+struct ServerList: Identifiable {
+    var id: Int
+    var name: String
+    var hasImage: Bool
+    var songs: [String]
 }
 
 struct Stat: Codable {
@@ -57,9 +66,80 @@ final class Library: ObservableObject {
     var liked: [Track] { all.filter { stat($0.id).liked } }
     var mostPlayed: [Track] { all.filter { stat($0.id).plays > 0 }.sorted { stat($0.id).plays > stat($1.id).plays } }
     @Published var busy = false
+    /// the server answered the last time it was asked
+    @Published var online = false
+    @Published var disconnected = UserDefaults.standard.bool(forKey: "disconnected") {
+        didSet { UserDefaults.standard.set(disconnected, forKey: "disconnected") }
+    }
+    private var edits: [String: [String]] = Store.load("edits.json", [:])
+    @Published var serverLists: [ServerList] = []
 
     var all: [Track] {
-        (local + remote).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        (local + remote.filter { online || isDownloaded($0) }).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    func isDownloaded(_ t: Track) -> Bool { t.isRemote && FileManager.default.fileExists(atPath: t.kept.path) }
+
+    func download(song t: Track) async {
+        if await fetch(t, keep: true) != nil {
+            objectWillChange.send()
+            Haptic.done()
+        }
+    }
+
+    func disconnect() {
+        disconnected = true
+        online = false
+        serverLists = []
+        status = "disconnected"
+    }
+
+    /// notices when the server goes away or comes back
+    func ping() async {
+        guard !disconnected, !server.isEmpty, !busy, let url = URL(string: base + "/api/playlists") else { return }
+        let up = await Net.get(url, headers: auth, timeout: 5) != nil
+        if up && !online {
+            await sync()
+        } else if !up && online {
+            online = false
+            serverLists = []
+            status = "lost the server"
+        }
+    }
+
+    // MARK: corrected song details
+
+    private func coverFile(_ id: String) -> URL {
+        Store.make(Store.support.appendingPathComponent("own_covers")).appendingPathComponent(Store.key(id))
+    }
+
+    private func applied(_ t: Track) -> Track {
+        guard let e = edits[t.id], e.count == 3 else { return t }
+        var t = t
+        (t.title, t.artist, t.album) = (e[0], e[1], e[2])
+        return t
+    }
+
+    func edit(_ t: Track, title: String, artist: String, album: String, cover: Data?) {
+        if let cover {
+            try? cover.write(to: coverFile(t.id))
+            covers.removeAllObjects()
+        }
+        // lyrics are filed under the title, so they move along
+        let dir = Store.support.appendingPathComponent("lyrics")
+        for ext in ["manual", "ttml", "lrc"] {
+            try? FileManager.default.moveItem(at: dir.appendingPathComponent(Store.key(t.id + t.title) + "." + ext),
+                                              to: dir.appendingPathComponent(Store.key(t.id + title) + "." + ext))
+        }
+        // a downloaded server song is named after its details too
+        let oldKept = t.kept
+        edits[t.id] = [title, artist, album]
+        Store.save("edits.json", edits)
+        local = local.map(applied)
+        remote = remote.map(applied)
+        if t.isRemote, let new = track(t.id)?.kept, new != oldKept { try? FileManager.default.moveItem(at: oldKept, to: new) }
+        Store.save("library.json", local)
+        Store.save("remote.json", remote)
     }
 
     func track(_ id: String) -> Track? { local.first { $0.id == id } ?? remote.first { $0.id == id } }
@@ -118,7 +198,7 @@ final class Library: ObservableObject {
             status = "reading \(i + 1) of \(files.count)"
             out.append(await Self.read(root.appendingPathComponent(p), id: p))
         }
-        local = out
+        local = out.map(applied)
         status = ""
         Store.save("library.json", local)
     }
@@ -190,6 +270,7 @@ final class Library: ObservableObject {
     func sync() async {
         UserDefaults.standard.set(server, forKey: "server")
         UserDefaults.standard.set(password, forKey: "password")
+        guard !disconnected else { return }
         guard !server.isEmpty else {
             remote = []
             Store.save("remote.json", remote)
@@ -200,6 +281,8 @@ final class Library: ObservableObject {
         status = "connecting…"
         guard let url = URL(string: base + "/api/library"), let (data, resp) = await Net.get(url, headers: auth, timeout: 30) else {
             status = "cannot reach the server"
+            online = false
+            serverLists = []
             return
         }
         guard resp.statusCode == 200, let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -214,8 +297,89 @@ final class Library: ObservableObject {
                          album: it["album"] as? String ?? "", trackNo: it["track_no"] as? Int ?? 0,
                          duration: (it["duration"] as? NSNumber)?.doubleValue ?? 0, ext: ext, remote: base + "/api/stream/" + id)
         }
+        remote = remote.map(applied)
+        online = true
         Store.save("remote.json", remote)
         status = "\(remote.count) songs on the server"
+        await loadServerLists()
+    }
+
+    /// empty when the server does not share playlists (or is older)
+    func loadServerLists() async {
+        var found: [ServerList] = []
+        if let url = URL(string: base + "/api/playlists"), let (d, r) = await Net.get(url, headers: auth), r.statusCode == 200,
+           let list = (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]] {
+            for (i, l) in list.enumerated() {
+                found.append(ServerList(id: i, name: l["name"] as? String ?? "playlist", hasImage: l["image"] as? Bool ?? false, songs: l["songs"] as? [String] ?? []))
+            }
+        }
+        serverLists = found
+    }
+
+    /// copies a shared playlist onto the phone as ordinary files, with covers, lyrics and its picture
+    func download(_ list: ServerList) async {
+        guard !busy else { return }
+        busy = true
+        let bg = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)
+        defer {
+            busy = false
+            UIApplication.shared.endBackgroundTask(bg)
+        }
+        func clean(_ s: String) -> String { String(s.map { "/\\:*?\"<>|".contains($0) ? "_" : $0 }.prefix(90)) }
+        var folder = clean(list.name)
+        if folder.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).isEmpty { folder = "playlist" }
+        folder = "server playlists/" + folder
+        Store.make(Store.music.appendingPathComponent(folder))
+        var ids: [String] = []
+        var failed = 0
+        for (n, song) in list.songs.enumerated() {
+            status = "\(list.name): \(n + 1) of \(list.songs.count)"
+            guard let t = remote.first(where: { $0.id == "server:" + song }) else { continue }
+            if let same = local.first(where: { $0.title.lowercased() == t.title.lowercased() && $0.artist.lowercased() == t.artist.lowercased() }) {
+                ids.append(same.id)
+                continue
+            }
+            let name = folder + "/" + clean("\(t.artist) - \(t.title)") + "." + t.ext
+            let dest = Store.music.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: dest.path) {
+                guard let got = await fetch(t), (try? FileManager.default.copyItem(at: got, to: dest)) != nil else {
+                    failed += 1
+                    continue
+                }
+            }
+            // the server's picture covers songs whose art was a separate file over there
+            if let art = await cover(t)?.jpegData(compressionQuality: 0.9) {
+                let embedded = ((try? await AVURLAsset(url: dest).load(.commonMetadata)) ?? []).contains { $0.commonKey == .commonKeyArtwork }
+                if !embedded {
+                    let key = t.album.isEmpty ? name : t.artist + "\u{1}" + t.album
+                    try? art.write(to: Store.make(Store.caches.appendingPathComponent("covers")).appendingPathComponent(Store.key(key)))
+                }
+            }
+            if let u = URL(string: base + "/api/lyrics/" + song), let (d, r) = await Net.get(u, headers: auth), r.statusCode == 200,
+               let v = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               let ext = v["ext"] as? String, ["ttml", "lrc", "txt"].contains(ext), let text = v["text"] as? String {
+                // only the kinds this app reads from beside a song
+                let side = dest.deletingPathExtension().appendingPathExtension(ext == "txt" ? "lrc" : ext)
+                if !FileManager.default.fileExists(atPath: side.path) { try? text.write(to: side, atomically: true, encoding: .utf8) }
+            }
+            ids.append(name)
+        }
+        var image: String? = nil
+        if list.hasImage, let u = URL(string: base + "/api/playlist_image/\(list.id)"), let (d, r) = await Net.get(u, headers: auth), r.statusCode == 200 {
+            let file = "playlist_" + Store.key(list.name)
+            try? d.write(to: Store.support.appendingPathComponent(file))
+            image = file
+        }
+        await scan()
+        busy = true
+        if let i = playlists.firstIndex(where: { $0.name == list.name }) {
+            playlists[i].tracks += ids.filter { !playlists[i].tracks.contains($0) }
+            if playlists[i].image == nil { playlists[i].image = image }
+        } else {
+            playlists.append(Playlist(name: list.name, tracks: ids, image: image))
+        }
+        status = failed > 0 ? "got \(ids.count) songs, \(failed) could not be downloaded" : "got \(list.name)"
+        Haptic.done()
     }
 
     /// a playable file for the song, downloading it first when it lives on the server
@@ -245,6 +409,7 @@ final class Library: ObservableObject {
     /// the embedded picture, the server's, or (failing that) one found on last.fm
     func cover(_ t: Track) async -> UIImage? {
         let id = t.album.isEmpty ? t.id : t.artist + "\u{1}" + t.album
+        if let d = try? Data(contentsOf: coverFile(t.id)), let img = UIImage(data: d) { return img }
         if let c = covers.object(forKey: id as NSString) { return c }
         if noCover.contains(id) { return nil }
         let file = Store.make(Store.caches.appendingPathComponent("covers")).appendingPathComponent(Store.key(id))

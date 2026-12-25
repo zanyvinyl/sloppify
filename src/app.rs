@@ -353,6 +353,7 @@ pub struct App {
     pub server: Option<crate::server::Server>,
     pub server_shared: Arc<Mutex<crate::server::Shared>>,
     pub remote: Vec<crate::remote::RemoteTrack>,
+    pub remote_lists: Vec<crate::remote::RemoteList>,
     pub remote_dl: HashSet<String>,
     pub server_ip: Option<String>,
     pub server_ip_shown: bool,
@@ -643,6 +644,7 @@ impl App {
             anim_pending: HashSet::new(),
             server: None,
             server_shared: Arc::new(Mutex::new(crate::server::Shared::default())),
+            remote_lists: Vec::new(),
             remote: config::load("remote.json"),
             remote_dl: HashSet::new(),
             server_ip: None,
@@ -960,6 +962,7 @@ impl App {
         if let Ok(mut sh) = self.server_shared.lock() {
             sh.set(&self.library, &prefix);
         }
+        self.share_lists();
     }
 
     /// puts the songs of the remote server into the library (replacing the ones that were there)
@@ -1012,6 +1015,117 @@ impl App {
         if let Ok(mut sh) = self.server_shared.lock() {
             sh.set(&self.library, &prefix);
         }
+        self.share_lists();
+    }
+
+    /// hands the playlists to the song server, or takes them away when sharing is off
+    pub fn share_lists(&self) {
+        let lists = if self.settings.share_playlists { self.playlists.shared() } else { Vec::new() };
+        if let Ok(mut sh) = self.server_shared.lock() {
+            sh.lists = lists;
+        }
+    }
+
+    /// copies a shared playlist here: the songs, their covers and lyrics, and the playlist itself
+    pub fn download_playlist(&mut self, n: usize) {
+        let Some(list) = self.remote_lists.get(n).cloned() else { return };
+        let Some(music) = self.settings.music_dirs.first().cloned() else {
+            self.say("add a music folder in settings first");
+            return;
+        };
+        let remote_dir = crate::remote::cache_dir().to_string_lossy().to_string();
+        // songs that are already here as files are not downloaded again
+        let have: HashMap<(String, String), String> = self
+            .library
+            .iter()
+            .filter(|t| !t.path.starts_with(&remote_dir))
+            .map(|t| ((t.title.to_lowercase(), t.first_artist().to_lowercase()), t.path.clone()))
+            .collect();
+        let items: Vec<(String, Track, String)> = list
+            .songs
+            .iter()
+            .filter_map(|id| {
+                let tail = format!("/api/stream/{id}");
+                self.remote.iter().find(|r| r.url.ends_with(&tail)).map(|r| (id.clone(), r.track.clone(), r.url.clone()))
+            })
+            .collect();
+        let (url, pw) = (self.settings.remote_url.clone(), self.settings.remote_password.clone());
+        self.say(format!("downloading {} ({} songs)...", list.name, items.len()));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let clean = |s: &str| s.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).take(90).collect::<String>();
+            let mut folder = clean(&list.name);
+            if folder.trim_matches(['.', ' ']).is_empty() {
+                folder = "playlist".into();
+            }
+            let dir = std::path::Path::new(&music).join("server playlists").join(folder);
+            let _ = std::fs::create_dir_all(&dir);
+            let mut paths: Vec<String> = Vec::new();
+            let mut failed = 0;
+            for (id, t, song_url) in items {
+                let path = match have.get(&(t.title.to_lowercase(), t.first_artist().to_lowercase())) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let ext = std::path::Path::new(&t.path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mp3".into());
+                        let target = dir.join(format!("{} - {}.{ext}", clean(&t.first_artist()), clean(&t.title))).to_string_lossy().to_string();
+                        if !std::path::Path::new(&target).exists() {
+                            if crate::remote::download(&song_url, &pw, &target).is_err() {
+                                failed += 1;
+                                continue;
+                            }
+                            // a cover that was only a picture next to the file on the other computer is put inside it
+                            if library::load_cover(&target, 8).is_none() {
+                                if let Some(b) = crate::remote::cover(&t.path) {
+                                    let _ = library::write_tags(&target, &library::TagEdit { cover: Some(b), ..Default::default() });
+                                }
+                            }
+                        }
+                        target
+                    }
+                };
+                // lyrics the person already has for this song are left alone
+                if crate::lyrics::local(&path).is_none() {
+                    if let Some((ext, text)) = crate::remote::lyrics(&url, &pw, &id) {
+                        let _ = std::fs::write(std::path::Path::new(&path).with_extension(ext), text);
+                    }
+                }
+                paths.push(path);
+            }
+            let mut image = String::new();
+            if list.has_image {
+                if let Some(b) = crate::remote::playlist_image(&url, &pw, list.index) {
+                    let file = dir.join(".playlist-picture");
+                    if std::fs::write(&file, b).is_ok() {
+                        image = file.to_string_lossy().to_string();
+                    }
+                }
+            }
+            run(&tx, &ctx, move |a| {
+                let count = paths.len();
+                match a.playlists.lists.iter().position(|l| l.name == list.name) {
+                    Some(i) => {
+                        let l = &mut a.playlists.lists[i];
+                        // downloading again adds what is new and keeps what was added here
+                        for p in paths {
+                            if !l.tracks.contains(&p) {
+                                l.tracks.push(p);
+                            }
+                        }
+                        if l.image.is_empty() {
+                            l.image = image;
+                        }
+                    }
+                    None => a.playlists.lists.push(Playlist { name: list.name.clone(), tracks: paths, image }),
+                }
+                a.playlists_dirty = true;
+                if failed > 0 {
+                    a.say(format!("got {count} songs of {}, {failed} could not be downloaded", list.name));
+                } else {
+                    a.say(format!("got {} ({count} songs)", list.name));
+                }
+                a.rescan();
+            });
+        });
     }
 
     /// reads the song list of the other computer
@@ -1025,6 +1139,7 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let r = crate::remote::sync(&url, &pw);
+            let lists = if r.is_ok() { crate::remote::playlists(&url, &pw) } else { Vec::new() };
             run(&tx, &ctx, move |a| match r {
                 Ok(list) => {
                     if crate::remote::NO_COVERS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1033,6 +1148,7 @@ impl App {
                         a.say(format!("added {} songs from the server", list.len()));
                     }
                     a.remote = list;
+                    a.remote_lists = lists;
                     config::save("remote.json", &a.remote);
                     a.merge_remote();
                     a.rebuild_index();
@@ -1045,6 +1161,7 @@ impl App {
 
     pub fn clear_remote(&mut self) {
         self.remote.clear();
+        self.remote_lists.clear();
         config::save("remote.json", &self.remote);
         self.merge_remote();
         self.rebuild_index();
@@ -2254,6 +2371,7 @@ impl App {
     pub fn save_all(&mut self) {
         config::save("settings.json", &self.settings);
         config::save("playlists.json", &self.playlists);
+        self.share_lists();
         config::save("profiles.json", &self.profiles);
         config::save("matches.json", &self.matches);
         config::save("pending.json", &self.pending);

@@ -111,6 +111,15 @@ final class LastFM: ObservableObject {
         }
     }
 
+    /// which album a song is on, as last.fm knows it
+    func album(artist: String, title: String) async -> String? {
+        if !key.isEmpty, let v = await call(["method": "track.getInfo", "artist": artist, "track": title, "api_key": key, "format": "json"]),
+           let t = v["track"] as? [String: Any], let a = t["album"] as? [String: Any] {
+            return a["title"] as? String
+        }
+        return await Downloader.lookup(artist: artist, title: title, seconds: 0)?.album
+    }
+
     // MARK: profile
 
     enum Tab: String, CaseIterable { case recent, artists, tracks, albums }
@@ -183,6 +192,11 @@ enum LastFMWeb {
         return d
     }
 
+    static func search(_ q: String) async -> [ChartItem] {
+        guard let html = await page("/search/tracks?q=\(enc(q))") else { return [] }
+        return rows(html)
+    }
+
     static func profile(_ user: String) async -> ProfileInfo? {
         guard let html = await page("/user/\(enc(user))") else { return nil }
         var p = ProfileInfo(name: user)
@@ -196,7 +210,11 @@ enum LastFMWeb {
     static func chart(_ user: String, _ tab: LastFM.Tab) async -> [ChartItem] {
         let path = tab == .recent ? "/user/\(enc(user))/library" : "/user/\(enc(user))/library/\(tab.rawValue)?date_preset=ALL"
         guard let html = await page(path) else { return [] }
-        return html.components(separatedBy: "<tr").dropFirst().compactMap { chunk in
+        return rows(html)
+    }
+
+    private static func rows(_ html: String) -> [ChartItem] {
+        html.components(separatedBy: "<tr").dropFirst().compactMap { chunk in
             let row = chunk.components(separatedBy: "</tr>")[0]
             guard row.contains("chartlist-name"),
                   let name = first(row, "class=\"chartlist-name\".*?<a[^>]*>([^<]+)</a>") else { return nil }

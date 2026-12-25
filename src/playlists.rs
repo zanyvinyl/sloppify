@@ -17,6 +17,19 @@ pub struct Playlists {
 }
 
 impl Playlists {
+    /// what the song server offers to other devices
+    pub fn shared(&self) -> Vec<crate::server::SharedList> {
+        let mut out: Vec<crate::server::SharedList> = self
+            .lists
+            .iter()
+            .map(|l| crate::server::SharedList { name: l.name.clone(), image: l.image.clone(), tracks: l.tracks.clone() })
+            .collect();
+        if !self.liked.is_empty() {
+            out.push(crate::server::SharedList { name: "liked songs".into(), image: String::new(), tracks: self.liked.clone() });
+        }
+        out
+    }
+
     pub fn is_liked(&self, path: &str) -> bool {
         self.liked.iter().any(|p| p == path)
     }

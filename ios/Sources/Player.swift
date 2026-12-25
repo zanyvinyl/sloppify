@@ -27,7 +27,7 @@ final class Player: ObservableObject {
     var useAnimated: Bool { UserDefaults.standard.object(forKey: "animated") as? Bool ?? true }
     var useIsland: Bool { UserDefaults.standard.object(forKey: "island") as? Bool ?? true }
 
-    private let av = AVPlayer()
+    private let av: Deck
     private var source: [Track] = []
     private var started = Date()
     private var listened: Double = 0
@@ -40,23 +40,19 @@ final class Player: ObservableObject {
     init(library: Library, lastfm: LastFM) {
         self.library = library
         self.lastfm = lastfm
+        av = Deck()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
-        av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] t in
-            MainActor.assumeIsolated { self?.tick(t.seconds) }
-        }
-        NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] n in
-            let item = n.object as? AVPlayerItem
-            MainActor.assumeIsolated {
-                guard let self, item === self.av.currentItem else { return }
-                if self.repeatMode == 2 {
-                    self.started = Date()
-                    self.listened = 0
-                    self.scrobbled = false
-                    self.seek(0)
-                    self.av.play()
-                } else {
-                    self.next()
-                }
+        av.onTick = { [weak self] t in self?.tick(t) }
+        av.onEnd = { [weak self] in
+            guard let self else { return }
+            if self.repeatMode == 2 {
+                self.started = Date()
+                self.listened = 0
+                self.scrobbled = false
+                self.seek(0)
+                self.av.play()
+            } else {
+                self.next()
             }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
@@ -149,21 +145,22 @@ final class Player: ObservableObject {
         island()
     }
 
+    /// the exact position, for the word sweep
+    var liveTime: Double { av.playing ? av.time : time }
+
+    func applyEqualizer() { av.applyEqualizer() }
+
     func seek(_ to: Double) {
         time = to
-        av.seek(to: CMTime(seconds: to, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor in
-                self?.publish()
-                self?.island()
-            }
-        }
+        av.seek(to)
+        publish()
+        island()
     }
 
     private func start(_ t: Track) {
         generation += 1
         let gen = generation
-        av.pause()
-        av.replaceCurrentItem(with: nil)
+        av.stop()
         current = t
         time = 0
         duration = t.duration
@@ -197,8 +194,16 @@ final class Player: ObservableObject {
                 return
             }
             guard gen == generation else { return }
-            av.replaceCurrentItem(with: AVPlayerItem(url: file))
+            do {
+                try av.load(file)
+            } catch {
+                loading = false
+                self.error = "this file cannot be played"
+                if !queue.isEmpty { next() } else { playing = false }
+                return
+            }
             loading = false
+            duration = av.duration
             if playing {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 av.play()
@@ -238,16 +243,6 @@ final class Player: ObservableObject {
             if step > 0 && step < 1 { listened += step }
         }
         time = t
-        if let d = av.currentItem?.duration.seconds, d.isFinite, d > 0, abs(d - duration) > 0.5 {
-            duration = d
-            publish()
-        }
-        // headphone buttons and other apps can stop the player behind our back
-        if playing && av.timeControlStatus == .paused && av.currentItem?.status == .failed {
-            error = "this file cannot be played"
-            next()
-            return
-        }
         if !scrobbled, duration >= 30, listened >= min(duration * 0.5, 240), let c = current {
             scrobbled = true
             let at = started
@@ -301,12 +296,16 @@ final class Player: ObservableObject {
         ]
         if let cover { info[MPMediaItemPropertyArtwork] = NowPlayingArt.still(cover) }
         if #available(iOS 26.0, *) {
-            NowPlayingArt.addAnimated(to: &info, files: animated, preview: cover, id: t.artist + t.album)
+            NowPlayingArt.addAnimated(to: &info, files: animated, preview: cover, id: t.artist + t.album,
+                                      mode: UserDefaults.standard.integer(forKey: "lockArt"))
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     // MARK: Dynamic Island
+
+    /// after a setting changes
+    func refreshNowPlaying() { publish() }
 
     func island() {
         guard let t = current, useIsland else {
@@ -352,8 +351,9 @@ enum NowPlayingArt {
 
     /// Moving artwork on the lock screen: the square one, and the tall one that fills the whole screen.
     @available(iOS 26.0, *)
-    static func addAnimated(to info: inout [String: Any], files: AnimatedCover.Files, preview: UIImage?, id: String) {
-        guard let preview else { return }
+    static func addAnimated(to info: inout [String: Any], files: AnimatedCover.Files, preview: UIImage?, id: String, mode: Int) {
+        // 0 full screen, 1 moving but small, 2 still
+        guard let preview, mode != 2 else { return }
         let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         // a preview whose shape does not match its key makes iOS ignore the video
         func art(_ url: URL, _ suffix: String, _ ratio: CGFloat) -> MPMediaItemAnimatedArtwork {
@@ -366,7 +366,7 @@ enum NowPlayingArt {
         if let u = files.square, keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
             info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = art(u, "1x1", 1)
         }
-        if let u = files.tall, keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+        if mode == 0, let u = files.tall, keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
             info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = art(u, "3x4", 0.75)
         }
     }

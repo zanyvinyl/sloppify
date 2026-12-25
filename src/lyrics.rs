@@ -399,6 +399,20 @@ fn labeled(mut l: Lyrics, src: &str) -> Lyrics {
     l
 }
 
+/// Lyrics already on this computer for a song (next to the file, or saved by the app), as (extension, text).
+/// Nothing is looked up online.
+pub fn local(path: &str) -> Option<(&'static str, String)> {
+    let p = std::path::Path::new(path);
+    let files = [
+        ("ttml", p.with_extension("ttml")),
+        ("lrc", p.with_extension("lrc")),
+        ("ttml", cache_path(path, "ttml")),
+        ("lrc", cache_path(path, "lrc")),
+        ("txt", p.with_extension("txt")),
+    ];
+    files.into_iter().find_map(|(ext, f)| std::fs::read_to_string(f).ok().map(|t| (ext, t)))
+}
+
 pub fn get(
     path: &str,
     artist: &str,

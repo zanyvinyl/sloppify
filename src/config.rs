@@ -78,6 +78,8 @@ pub struct Settings {
     pub server_enabled: bool,
     pub server_port: u16,
     pub server_password: String,
+    /// other devices may also download this computer's playlists
+    pub share_playlists: bool,
     /// another computer's server whose songs are added to the library
     pub remote_url: String,
     pub remote_password: String,
@@ -147,6 +149,7 @@ impl Default for Settings {
             server_enabled: false,
             server_port: 8765,
             server_password: String::new(),
+            share_playlists: false,
             remote_url: String::new(),
             remote_password: String::new(),
             anim_pref: BTreeMap::new(),

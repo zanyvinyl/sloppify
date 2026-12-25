@@ -81,6 +81,8 @@ struct SettingsView: View {
     @AppStorage("animated") private var animated = true
     @State private var query = ""
     @State private var look = false
+    @State private var equalizer = false
+    @AppStorage("lockArt") private var lockArt = 0
     @State private var importing = false
     @State private var photo: PhotosPickerItem?
     @State private var photoFor = 0
@@ -96,6 +98,12 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            if show("equalizer sound eq bass") {
+                Section("sound") {
+                    Button { equalizer = true } label: { Label("equalizer", systemImage: "slider.vertical.3") }
+                }
+                .listRowBackground(theme.card)
+            }
             if show("theme appearance editor blur dim zcfg import colors accent font background preset cover") {
                 Section("theme") {
                     Button {
@@ -128,8 +136,8 @@ struct SettingsView: View {
                         LabeledContent("font", value: theme.fontName.isEmpty ? "system" : theme.fontName)
                     }
                     Button("import a font file") { kind = 2; importing = true }
-                    Button("background picture") { photoFor = 0; picking = true }
-                    Button("player picture") { photoFor = 1; picking = true }
+                    Button("picture behind the main screens") { photoFor = 0; picking = true }
+                    Button("picture behind the now playing screen") { photoFor = 1; picking = true }
                     if !theme.data.background_image.isEmpty || !theme.data.player_image.isEmpty {
                         Button("remove pictures", role: .destructive) {
                             theme.data.background_image = ""
@@ -154,7 +162,11 @@ struct SettingsView: View {
                     TextField("address, like 192.168.1.20:7878", text: $library.server)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     SecureField("password", text: $library.password)
-                    Button("connect") { Task { await library.sync() } }
+                    Button("connect") {
+                        library.disconnected = false
+                        Task { await library.sync() }
+                    }
+                    if library.online { Button("disconnect", role: .destructive) { library.disconnect() } }
                     if !library.status.isEmpty { Text(library.status).foregroundStyle(theme.muted) }
                 }
                 .listRowBackground(theme.card)
@@ -177,6 +189,12 @@ struct SettingsView: View {
                     Toggle("haptics", isOn: $haptics)
                     Toggle("Dynamic Island and lyrics card", isOn: $island).onChange(of: island) { _, _ in player.island() }
                     Toggle("animated album covers", isOn: $animated)
+                    Picker("lock screen cover", selection: $lockArt) {
+                        Text("moving, full screen").tag(0)
+                        Text("moving, small").tag(1)
+                        Text("still").tag(2)
+                    }
+                    .onChange(of: lockArt) { _, _ in player.refreshNowPlaying() }
                 }
                 .listRowBackground(theme.card)
             }
@@ -184,6 +202,7 @@ struct SettingsView: View {
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("settings")
         .sheet(isPresented: $look) { AppearanceView(forPlayer: false) }
+        .sheet(isPresented: $equalizer) { EqualizerView() }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "search settings")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {

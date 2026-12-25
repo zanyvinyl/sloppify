@@ -314,12 +314,12 @@ struct LyricsView: View {
         }
     }
 
-    /// word-timed lines light up word by word
-    private func text(_ line: LyricLine, active: Bool) -> Text {
-        if !active || line.words.isEmpty { return Text(line.text.isEmpty ? "♪" : line.text) }
-        return line.words.reduce(Text("")) { out, w in
-            out + Text(w.text).foregroundColor(player.time >= w.t - 0.05 ? .white : .white.opacity(0.35))
-        }
+    @ViewBuilder private func text(_ line: LyricLine, active: Bool) -> some View {
+        if active && !line.words.isEmpty { SweepLine(line: line) } else { plain(line) }
+    }
+
+    private func plain(_ line: LyricLine) -> Text {
+        return Text(line.text.isEmpty ? "♪" : line.text)
     }
 }
 

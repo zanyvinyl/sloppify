@@ -151,6 +151,7 @@ pub fn run(args: &[String]) -> ! {
     }
     let skip_prefix = crate::remote::cache_dir().to_string_lossy().to_string();
     let mut cache: HashMap<String, library::Track> = config::load::<Vec<library::Track>>("library.json").into_iter().map(|t| (t.path.clone(), t)).collect();
+    let share = st.share_playlists || args.iter().any(|a| a == "--share-playlists");
     loop {
         println!("scanning {}...", dirs.join(", "));
         let mut tracks = library::scan(&dirs, &[], &cache, |_| {});
@@ -161,6 +162,7 @@ pub fn run(args: &[String]) -> ! {
         cache = tracks.iter().map(|t| (t.path.clone(), t.clone())).collect();
         if let Ok(mut sh) = shared.lock() {
             sh.set(&tracks, &skip_prefix);
+            sh.lists = if share { config::load::<crate::playlists::Playlists>("playlists.json").shared() } else { Vec::new() };
         }
         // new files are picked up every 10 minutes
         std::thread::sleep(std::time::Duration::from_secs(600));

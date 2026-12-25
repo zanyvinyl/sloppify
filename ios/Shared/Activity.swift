@@ -22,7 +22,7 @@ enum RemoteButtons {
     static var handler: (@MainActor (Int) -> Void)?
 }
 
-struct PlayerButtonIntent: LiveActivityIntent {
+struct PlayerButtonIntent: LiveActivityIntent, AudioPlaybackIntent {
     static var title: LocalizedStringResource = "sloppify player button"
 
     @Parameter(title: "button") var button: Int

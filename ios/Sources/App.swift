@@ -24,6 +24,14 @@ struct SloppifyApp: App {
                 .task {
                     await library.scan()
                     await library.sync()
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(15))
+                        await library.ping()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    player.island()
+                    Task { await library.ping() }
                 }
         }
     }

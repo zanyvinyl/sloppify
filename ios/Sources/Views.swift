@@ -207,6 +207,7 @@ struct TrackCover: View {
 /// Tap plays; holding brings the song's menu up from the bottom.
 struct TrackRow: View {
     @EnvironmentObject var theme: Theme
+    @EnvironmentObject var library: Library
     @EnvironmentObject var player: Player
     let track: Track
     let list: [Track]
@@ -221,7 +222,7 @@ struct TrackRow: View {
                 Text(track.title).font(theme.font(16, .medium)).lineLimit(1)
                     .foregroundStyle(player.current?.id == track.id ? theme.accent : theme.text)
                 HStack(spacing: 4) {
-                    if track.isRemote { Image(systemName: "network").font(.caption2) }
+                    if track.isRemote { Image(systemName: library.isDownloaded(track) ? "arrow.down.circle.fill" : "network").font(.caption2) }
                     Text(track.artist).lineLimit(1)
                 }
                 .font(theme.font(13)).foregroundStyle(theme.muted)
@@ -283,6 +284,8 @@ struct TrackMenu: View {
     @State var importing = false // not private: the init is used from other files
     @State var info = false
     @State var maker = false
+    @State var editing = false
+    @State var equalizer = false
 
     var body: some View {
         List {
@@ -324,13 +327,13 @@ struct TrackMenu: View {
                 library.change(track.id) { $0.hidden.toggle() }
             }
             MenuRow(title: "song info", icon: "info.circle") { info = true }
+            MenuRow(title: "edit details / match", icon: "pencil") { editing = true }
+            MenuRow(title: "equalizer", icon: "slider.vertical.3") { equalizer = true }
             MenuRow(title: "make lyrics", icon: "pencil.and.list.clipboard") { maker = true }
             MenuRow(title: "use my own lyrics file", icon: "quote.bubble") { importing = true }
             if track.isRemote {
                 MenuRow(title: "download for offline", icon: "arrow.down.circle") {
-                    Task {
-                        if await library.fetch(track, keep: true) != nil { Haptic.done() }
-                    }
+                    Task { await library.download(song: track) }
                     dismiss()
                 }
             } else {
@@ -347,6 +350,8 @@ struct TrackMenu: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(theme.background)
         .sheet(isPresented: $info) { SongInfoView(track: track) }
+        .sheet(isPresented: $editing) { EditSongView(track: track) }
+        .sheet(isPresented: $equalizer) { EqualizerView() }
         .fullScreenCover(isPresented: $maker) { LyricMakerView(track: track) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { r in
             if case .success(let u) = r {
@@ -534,7 +539,12 @@ struct PlaylistsView: View {
                     PlaylistDetail(id: p.id)
                 } label: {
                     HStack {
-                        Label(p.name, systemImage: "music.note.list")
+                        if let file = p.image, let img = UIImage(contentsOfFile: Store.support.appendingPathComponent(file).path) {
+                            CoverImage(image: img, side: 36)
+                            Text(p.name)
+                        } else {
+                            Label(p.name, systemImage: "music.note.list")
+                        }
                         Spacer()
                         Text("\(p.tracks.count)").foregroundStyle(theme.muted)
                     }
@@ -546,9 +556,30 @@ struct PlaylistsView: View {
                 .listRowBackground(Color.clear)
             }
             .onDelete { library.playlists.remove(atOffsets: $0) }
+            if !library.serverLists.isEmpty {
+                Section("on the server") {
+                    ForEach(library.serverLists) { l in
+                        Button {
+                            Haptic.tap()
+                            Task { await library.download(l) }
+                        } label: {
+                            HStack {
+                                Label(l.name, systemImage: "arrow.down.circle")
+                                Spacer()
+                                Text("\(l.songs.count)").foregroundStyle(theme.muted)
+                            }
+                        }
+                        .disabled(library.busy)
+                        .listRowBackground(Color.clear)
+                    }
+                    if !library.status.isEmpty { Text(library.status).font(theme.font(12)).foregroundStyle(theme.muted).listRowBackground(Color.clear) }
+                }
+            }
         }
         .listStyle(.plain)
         .navigationTitle("playlists")
+        .task { if !library.server.isEmpty { await library.loadServerLists() } }
+        .refreshable { await library.loadServerLists() }
         .toolbar {
             Button { renaming = nil; name = ""; naming = true } label: { Image(systemName: "plus") }
         }

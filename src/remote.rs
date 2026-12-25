@@ -135,6 +135,68 @@ pub fn sync(url: &str, password: &str) -> Result<Vec<RemoteTrack>, String> {
     Ok(out)
 }
 
+/// a playlist another computer shares
+#[derive(Clone)]
+pub struct RemoteList {
+    pub name: String,
+    /// its number on the server, for asking for the picture
+    pub index: usize,
+    pub has_image: bool,
+    /// song ids, as at the end of their stream addresses
+    pub songs: Vec<String>,
+}
+
+fn fetch(url: &str, password: &str) -> Option<Vec<u8>> {
+    let r = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .build()
+        .get(url)
+        .set("Authorization", &format!("Bearer {password}"))
+        .timeout(Duration::from_secs(30))
+        .call()
+        .ok()?;
+    let mut b = Vec::new();
+    r.into_reader().take(16 << 20).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// empty when the server does not share playlists (or is older)
+pub fn playlists(url: &str, password: &str) -> Vec<RemoteList> {
+    let Some(v) = fetch(&format!("{}/api/playlists", base(url)), password).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return Vec::new();
+    };
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .map(|(index, l)| RemoteList {
+                    name: l["name"].as_str().unwrap_or("playlist").to_string(),
+                    index,
+                    has_image: l["image"].as_bool().unwrap_or(false),
+                    songs: l["songs"].as_array().map(|s| s.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect()).unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn playlist_image(url: &str, password: &str, index: usize) -> Option<Vec<u8>> {
+    fetch(&format!("{}/api/playlist_image/{index}", base(url)), password)
+}
+
+/// (extension, text) of the lyrics the server has for a song
+pub fn lyrics(url: &str, password: &str, id: &str) -> Option<(&'static str, String)> {
+    let v: Value = serde_json::from_slice(&fetch(&format!("{}/api/lyrics/{id}", base(url)), password)?).ok()?;
+    // the extension comes from another computer: only the known ones become file names
+    let ext = match v["ext"].as_str()? {
+        "ttml" => "ttml",
+        "lrc" => "lrc",
+        "txt" => "txt",
+        _ => return None,
+    };
+    Some((ext, v["text"].as_str()?.to_string()))
+}
+
 /// downloads one song into the cache. A dropped connection is retried and the download resumes where it
 /// stopped; the file only gets its real name once it is complete, so a broken download is never played.
 pub fn download(url: &str, password: &str, dest: &str) -> Result<(), String> {

@@ -32,6 +32,7 @@ targets:
         UIBackgroundModes: [audio]
         UIAppFonts: [Montserrat-Regular.ttf]
         NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSLocalNetworkUsageDescription: to play songs from your own song server
