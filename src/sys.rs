@@ -189,3 +189,19 @@ mod tests {
         assert!(c.get_program().to_string_lossy().contains("ffmpeg"));
     }
 }
+
+/// glibc keeps big freed buffers (video frames, decoded pictures) for later use, and the app's memory
+/// creeps up with them. A fixed limit makes it hand anything over 1 MB straight back to the system.
+pub fn tune_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: mallopt only changes a setting of the allocator, before any other thread runs
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 1 << 20);
+        }
+    }
+}

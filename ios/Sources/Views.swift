@@ -307,7 +307,9 @@ struct TrackMenu: View {
             Menu {
                 ForEach(library.playlists) { p in
                     Button(p.name) {
-                        if let i = library.playlists.firstIndex(where: { $0.id == p.id }) { library.playlists[i].tracks.append(track.id) }
+                        if let i = library.playlists.firstIndex(where: { $0.id == p.id }), !library.playlists[i].tracks.contains(track.id) {
+                            library.playlists[i].tracks.append(track.id)
+                        }
                         Haptic.done()
                         dismiss()
                     }
@@ -518,7 +520,7 @@ struct PlaylistsView: View {
 
     var body: some View {
         List {
-            NavigationLink { TrackList(title: "liked songs", tracks: library.liked) } label: { Label("liked songs", systemImage: "heart.fill") }
+            NavigationLink { TrackList(title: "liked", tracks: library.liked) } label: { Label("liked", systemImage: "heart.fill") }
                 .listRowBackground(Color.clear)
             NavigationLink { TrackList(title: "most played", tracks: library.mostPlayed) } label: { Label("most played", systemImage: "chart.bar.fill") }
                 .listRowBackground(Color.clear)
@@ -529,7 +531,7 @@ struct PlaylistsView: View {
                     PlaylistDetail(id: p.id)
                 } label: {
                     HStack(spacing: 10) {
-                        PlaylistTile(name: p.name, image: PlaylistArt.load(p.image), side: 36)
+                        PlaylistTile(name: p.name, image: PlaylistArt.load(p.image), side: 36, file: p.image)
                         Text(p.name)
                         Spacer()
                         Text("\(p.tracks.count)").foregroundStyle(theme.muted)

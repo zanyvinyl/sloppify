@@ -53,10 +53,16 @@ impl App {
             .exact_height(if self.ui.knob.wave { self.ui.bar_height.max(44.0 + self.ui.knob.wave_height + 24.0) } else { self.ui.bar_height })
             .frame(frame)
             .show(ctx, |ui| {
+                // The buttons on the right keep their room on a narrow (vertical) window;
+                // the volume slider and then the song's name give way first.
+                let total = ui.available_width();
+                let slider = ((total - 800.0) / 4.0).clamp(36.0, 90.0);
+                let right = (total * 0.30).max(300.0 + slider);
+                let left = (total * 0.28).min(total - right - 270.0).max(130.0);
                 StripBuilder::new(ui)
-                    .size(Size::relative(0.28).at_least(160.0))
+                    .size(Size::exact(left))
                     .size(Size::remainder())
-                    .size(Size::relative(0.30).at_least(220.0))
+                    .size(Size::exact(right))
                     .horizontal(|mut strip| {
                         strip.cell(|ui| self.bar_left(ui));
                         strip.cell(|ui| self.bar_center(ui));
@@ -299,7 +305,8 @@ impl App {
                 self.set_fs(true);
             }
             ui.add_space(6.0);
-            ui.spacing_mut().slider_width = 90.0;
+            // the same sum as in draw_bar
+            ui.spacing_mut().slider_width = ((ui.ctx().screen_rect().width() - 828.0) / 4.0).clamp(36.0, 90.0);
             let mut vol = self.settings.volume;
             let slider = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
             if slider.changed() {

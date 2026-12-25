@@ -115,7 +115,7 @@ impl App {
         let surface = c(self.ui.surface);
         let (title, subtitle) = match &self.view {
             View::Songs => ("songs".to_string(), String::new()),
-            View::Liked => ("liked songs".to_string(), String::new()),
+            View::Liked => ("liked".to_string(), String::new()),
             View::Playlist(i) => (
                 self.playlists.lists.get(*i).map(|l| l.name.clone()).unwrap_or_default(),
                 "playlist".to_string(),
@@ -143,12 +143,21 @@ impl App {
             wash(ui.painter(), ui.max_rect().expand(18.0), 190.0, col);
         }
 
+        // where the search box has no room beside the title, it goes underneath
+        let wide = ui.available_width() >= 640.0;
         ui.horizontal(|ui| {
             if let Some(i) = pl_idx {
                 let image = self.playlists.lists.get(i).map(|l| l.image.clone()).unwrap_or_default();
                 let key = format!("pl:{image}");
                 let size = Vec2::splat(88.0);
+                let moving = self.playlist_gif(&image);
                 match (image.is_empty(), self.art.get(&key)) {
+                    (false, _) if moving.is_some() => {
+                        if let Some((id, sz)) = moving {
+                            let uv = super::skin::cover_uv(Rect::from_min_size(egui::Pos2::ZERO, size), sz[0] as f32, sz[1] as f32);
+                            ui.add(egui::Image::new((id, size)).uv(uv).rounding(self.ui.rounding));
+                        }
+                    }
                     (false, Some(tex)) => {
                         ui.add(egui::Image::new((tex.id(), size)).rounding(self.ui.rounding));
                     }
@@ -220,8 +229,13 @@ impl App {
                     });
                 }
             });
-            self.search_box(ui, true);
+            if wide {
+                self.search_box(ui, true);
+            }
         });
+        if !wide {
+            ui.horizontal(|ui| self.search_box(ui, true));
+        }
         ui.add_space(8.0);
 
         let all: Vec<usize> = self.visible.clone();
@@ -280,9 +294,11 @@ impl App {
 
     fn track_table(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>, in_playlist: Option<usize>) {
         let row_h = self.ui.row_height;
-        let two_line = row_h >= 40.0;
+        // a narrow window drops the artist and album columns rather than squashing the titles
+        let room = ui.available_width();
+        let two_line = row_h >= 40.0 || (room < 460.0 && row_h >= 34.0);
         let show_num = self.ui.show_track_numbers;
-        let show_album = self.ui.show_album_column;
+        let show_album = self.ui.show_album_column && room >= 620.0;
         let show_dur = self.ui.show_duration_column;
         let show_cover = self.ui.show_row_covers;
         let accent = self.accent_c();
@@ -411,14 +427,7 @@ impl App {
                         let p = ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(visible_part);
                         let lc = Color32::from_rgba_unmultiplied(hl_color.r(), hl_color.g(), hl_color.b(), (a * 255.0) as u8);
                         let rc = Color32::from_rgba_unmultiplied(hl_color.r(), hl_color.g(), hl_color.b(), 0);
-                        let mut mesh = egui::Mesh::default();
-                        mesh.colored_vertex(full.left_top(), lc);
-                        mesh.colored_vertex(full.right_top(), rc);
-                        mesh.colored_vertex(full.right_bottom(), rc);
-                        mesh.colored_vertex(full.left_bottom(), lc);
-                        mesh.add_triangle(0, 1, 2);
-                        mesh.add_triangle(0, 2, 3);
-                        p.add(egui::Shape::mesh(mesh));
+                        super::sidebar::rounded_fade(&p, full, rounding.min(10.0), lc, rc);
                     }
                     if let Some(g) = group {
                         let col: Color32 = super::group_color(flags, groups_ref, g);
@@ -699,7 +708,14 @@ impl App {
             return false;
         }
         let art_rect = Rect::from_min_size(rect.min, Vec2::splat(s));
+        let moving = key.strip_prefix("pl:").and_then(|image| self.playlist_gif(image));
         match self.art.get(key) {
+            _ if moving.is_some() => {
+                if let Some((id, sz)) = moving {
+                    let uv = super::skin::cover_uv(art_rect, sz[0] as f32, sz[1] as f32);
+                    egui::Image::new((id, Vec2::splat(s))).uv(uv).rounding(rounding).paint_at(ui, art_rect);
+                }
+            }
             Some(tex) => {
                 egui::Image::new((tex.id(), Vec2::splat(s))).rounding(rounding).paint_at(ui, art_rect);
             }
@@ -712,7 +728,8 @@ impl App {
         }
         let p = ui.painter_at(rect);
         if resp.hovered() {
-            p.rect_stroke(art_rect, rounding, egui::Stroke::new(2.0_f32, accent));
+            // drawn just inside the cover's edge, so nothing shows from behind it
+            p.rect_stroke(art_rect.shrink(1.0), (rounding - 1.0).max(0.0), egui::Stroke::new(2.0_f32, accent));
         }
         let chars = (s / 7.5) as usize;
         p.text(egui::pos2(rect.left(), rect.top() + s + 6.0), Align2::LEFT_TOP, clip(title, chars), FontId::proportional(14.0), text);
@@ -739,7 +756,7 @@ impl App {
                     Some(p) => (format!("song:{p}"), ArtSrc::Audio(p)),
                     None => ("home:liked".to_string(), ArtSrc::Image(String::new())),
                 };
-                if self.home_tile(ui, s, &key, src, "♥", "liked songs", &super::count(liked, "song")) {
+                if self.home_tile(ui, s, &key, src, "♥", "liked", &super::count(liked, "song")) {
                     goto = Some(View::Liked);
                 }
                 for i in 0..self.playlists.lists.len() {

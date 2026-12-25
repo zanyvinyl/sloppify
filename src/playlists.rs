@@ -25,7 +25,7 @@ impl Playlists {
             .map(|l| crate::server::SharedList { name: l.name.clone(), image: l.image.clone(), tracks: l.tracks.clone() })
             .collect();
         if !self.liked.is_empty() {
-            out.push(crate::server::SharedList { name: "liked songs".into(), image: String::new(), tracks: self.liked.clone() });
+            out.push(crate::server::SharedList { name: "liked".into(), image: String::new(), tracks: self.liked.clone() });
         }
         out
     }

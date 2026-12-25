@@ -483,7 +483,9 @@ impl App {
         let panel = if self.panel_width_forced {
             panel.exact_width(w)
         } else {
-            panel.resizable(true).default_width(w).width_range(130.0..=700.0)
+            // leave the songs some room on a narrow window
+            let widest = (ctx.screen_rect().width() * 0.4).clamp(130.0, 700.0);
+            panel.resizable(true).default_width(w).width_range(130.0..=widest)
         };
         let out = panel.frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -510,7 +512,7 @@ impl App {
         });
         if !self.panel_width_forced && !self.force_panel_width {
             let nw = out.response.rect.width();
-            if (nw - w).abs() > 1.0 {
+            if (nw - w).abs() > 1.0 && ctx.input(|i| i.pointer.any_down()) {
                 self.ui.right_panel_width = nw;
             }
         }
@@ -677,7 +679,9 @@ impl App {
         let panel = if self.panel_width_forced {
             panel.exact_width(w)
         } else {
-            panel.resizable(true).default_width(w).width_range(130.0..=700.0)
+            // leave the songs some room on a narrow window
+            let widest = (ctx.screen_rect().width() * 0.4).clamp(130.0, 700.0);
+            panel.resizable(true).default_width(w).width_range(130.0..=widest)
         };
         let muted = c(self.ui.muted);
         let out = panel.frame(frame).show(ctx, |ui| {
@@ -728,7 +732,7 @@ impl App {
         });
         if !self.panel_width_forced && !self.force_panel_width {
             let nw = out.response.rect.width();
-            if (nw - w).abs() > 1.0 {
+            if (nw - w).abs() > 1.0 && ctx.input(|i| i.pointer.any_down()) {
                 match root {
                     0 => self.ui.queue_width = nw,
                     1 => self.ui.lyrics_width = nw,

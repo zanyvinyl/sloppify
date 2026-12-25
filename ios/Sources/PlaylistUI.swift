@@ -12,6 +12,12 @@ enum PlaylistArt {
     /// the middle square of a chosen photo, small enough to draw quickly
     static func save(_ data: Data) -> String? {
         guard let src = UIImage(data: data), src.size.width > 0, src.size.height > 0 else { return nil }
+        // a gif is kept as it is, so it goes on moving
+        if data.starts(with: Array("GIF8".utf8)) {
+            let file = "playlist_" + UUID().uuidString + ".gif"
+            do { try data.write(to: Store.support.appendingPathComponent(file)) } catch { return nil }
+            return file
+        }
         let side: CGFloat = 800
         let k = side / min(src.size.width, src.size.height)
         let size = CGSize(width: src.size.width * k, height: src.size.height * k)
@@ -60,6 +66,14 @@ struct PlaylistTile: View {
     let name: String
     let image: UIImage?
     let side: CGFloat
+    var file: String? = nil
+
+    /// the frames, when the picture is a gif (downloaded ones have no extension, so the content decides)
+    private var film: Pictures.Film? {
+        guard image != nil, let file, !file.isEmpty,
+              let f = Pictures.film(at: Store.support.appendingPathComponent(file)), f.frames.count > 1 else { return nil }
+        return f
+    }
 
     private var tint: Color {
         let sum = name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 360 }
@@ -68,7 +82,9 @@ struct PlaylistTile: View {
 
     var body: some View {
         ZStack {
-            if let image {
+            if let film {
+                Picture(film: film, fill: true)
+            } else if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 tint
@@ -185,7 +201,7 @@ struct TrackList: View {
         VStack(alignment: .leading, spacing: 12) {
             if playlist != nil {
                 HStack(spacing: 14) {
-                    PlaylistTile(name: title, image: picture, side: 112)
+                    PlaylistTile(name: title, image: picture, side: 112, file: list?.image)
                         .onTapGesture { picking = true }
                     VStack(alignment: .leading, spacing: 6) {
                         Text(title).font(theme.font(22, .bold)).lineLimit(2)

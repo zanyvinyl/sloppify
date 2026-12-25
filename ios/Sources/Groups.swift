@@ -143,7 +143,8 @@ struct GroupPicker: View {
             guard picked.isEmpty else { return }
             if let g = library.group(of: track.id) {
                 before = library.groups[g]
-                picked = before
+                // songs since deleted would leave holes in the numbering
+                picked = before.filter { library.track($0) != nil }
             } else {
                 picked = [track.id]
             }

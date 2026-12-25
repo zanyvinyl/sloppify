@@ -58,9 +58,11 @@ enum Pictures {
     private static var known: [String: Film] = [:]
 
     static func film(_ file: String) -> Film? {
-        if let f = known[file] { return f }
-        if file.isEmpty { return nil }
-        let url = Theme.assets.appendingPathComponent(file)
+        file.isEmpty ? nil : film(at: Theme.assets.appendingPathComponent(file))
+    }
+
+    static func film(at url: URL) -> Film? {
+        if let f = known[url.path] { return f }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         var out = Film(frames: [], ends: [])
         var total = 0.0
@@ -76,7 +78,7 @@ enum Pictures {
             out.ends.append(total)
         }
         if out.frames.isEmpty { return nil }
-        known[file] = out
+        known[url.path] = out
         return out
     }
 }
@@ -85,6 +87,7 @@ enum Pictures {
 struct Picture: View {
     let film: Pictures.Film
     var template = false
+    var fill = false
 
     var body: some View {
         if film.frames.count == 1 {
@@ -98,7 +101,7 @@ struct Picture: View {
     }
 
     private func frame(_ image: UIImage) -> some View {
-        Image(uiImage: image).renderingMode(template ? .template : .original).resizable().scaledToFit()
+        Image(uiImage: image).renderingMode(template ? .template : .original).resizable().aspectRatio(contentMode: fill ? .fill : .fit)
     }
 }
 

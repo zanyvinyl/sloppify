@@ -1094,7 +1094,8 @@ impl App {
             let mut image = String::new();
             if list.has_image {
                 if let Some(b) = crate::remote::playlist_image(&url, &pw, list.index) {
-                    let file = dir.join(".playlist-picture");
+                    // the name tells later whether the picture moves
+                    let file = dir.join(if b.starts_with(b"GIF8") { ".playlist-picture.gif" } else { ".playlist-picture" });
                     if std::fs::write(&file, b).is_ok() {
                         image = file.to_string_lossy().to_string();
                     }
@@ -1410,6 +1411,21 @@ impl App {
             });
         }
         None
+    }
+
+    /// The current frame of a playlist picture that moves. None for still pictures (and while the
+    /// gif is loading), which are drawn from the ordinary picture cache.
+    pub fn playlist_gif(&mut self, image: &str) -> Option<(egui::TextureId, [usize; 2])> {
+        if !image.to_lowercase().ends_with(".gif") {
+            return None;
+        }
+        let t = self.ctx.input(|i| i.time);
+        let a = self.anim(image, 256, 0.0)?;
+        let frame = (a.at(t).id(), a.size);
+        if a.animated() {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+        Some(frame)
     }
 
     pub fn icon_tex(&mut self, name: &str) -> Option<(egui::TextureId, [usize; 2], bool)> {
@@ -2104,11 +2120,19 @@ impl App {
             Ok(Some(f)) => {
                 let dir = config::dir().join("playlist_art");
                 let _ = std::fs::create_dir_all(&dir);
-                let dest = dir.join(format!("{:x}.png", md5::compute(format!("{f}{}", now_unix()).as_bytes())));
-                let saved = library::load_image_file(&f, 512)
-                    .and_then(|(s, rgba)| image::RgbaImage::from_raw(s[0] as u32, s[1] as u32, rgba))
-                    .map(|img| img.save(&dest).is_ok())
-                    .unwrap_or(false);
+                let gif = f.to_lowercase().ends_with(".gif");
+                let ext = if gif { "gif" } else { "png" };
+                let dest = dir.join(format!("{:x}.{ext}", md5::compute(format!("{f}{}", now_unix()).as_bytes())));
+                let still = library::load_image_file(&f, 512);
+                let saved = if gif {
+                    // kept as it is, so it goes on moving
+                    still.is_some() && std::fs::copy(&f, &dest).is_ok()
+                } else {
+                    still
+                        .and_then(|(s, rgba)| image::RgbaImage::from_raw(s[0] as u32, s[1] as u32, rgba))
+                        .map(|img| img.save(&dest).is_ok())
+                        .unwrap_or(false)
+                };
                 run(&tx, &ctx, move |a| {
                     if saved {
                         let at = if a.playlists.lists.get(idx).map_or(false, |l| l.name == name) {

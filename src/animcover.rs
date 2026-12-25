@@ -248,13 +248,16 @@ impl Drop for Video {
 
 /// Starts playing the cover in a loop. `blur` is the strength from the settings (0 = sharp).
 pub fn play(ctx: &egui::Context, f: &Found, blur: f32) -> Option<Video> {
-    let [w, h] = f.size;
+    // a blurred background looks the same from a smaller picture, and every frame then takes far less memory
+    let k = if blur > 6.0 { 2 } else if blur > 0.5 { 3 } else { 4 };
+    let [w, h] = [f.size[0] * k / 4, f.size[1] * k / 4];
     let mut vf = format!("fps=24,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}");
     if blur > 0.5 {
-        vf.push_str(&format!(",gblur=sigma={:.1}", blur * 0.5));
+        vf.push_str(&format!(",gblur=sigma={:.1}", blur * 0.5 * k as f32 / 4.0));
     }
     let mut child = crate::sys::ffmpeg()
-        .args(["-v", "error", "-re", "-stream_loop", "-1", "-i"])
+        // ffmpeg otherwise keeps frames in flight for every core of the processor
+        .args(["-v", "error", "-threads", "2", "-filter_threads", "1", "-re", "-stream_loop", "-1", "-i"])
         .arg(&f.file)
         .args(["-an", "-vf"])
         .arg(vf)
@@ -277,7 +280,7 @@ pub fn play(ctx: &egui::Context, f: &Found, blur: f32) -> Option<Video> {
             ctx2.request_repaint();
         }
     });
-    Some(Video { child, slot, size: f.size })
+    Some(Video { child, slot, size: [w, h] })
 }
 
 /// The first few seconds as small square frames (10 per second), for the little animated preview in the tag editor.

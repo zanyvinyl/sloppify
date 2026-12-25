@@ -30,6 +30,7 @@ mod zico;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    sys::tune_memory();
     // no window: just share the music folders (see README, "song server")
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a == "--serve").unwrap_or(false) {

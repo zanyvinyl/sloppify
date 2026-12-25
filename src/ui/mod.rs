@@ -23,7 +23,7 @@ pub use songinfo::{shareable, Share, SongInfo};
 use crate::app::{art_request, App, ArtJob, ArtSrc, DragRows, QDrag, Region, Act};
 use crate::library::Track;
 use crate::theme::c;
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, Color32, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 

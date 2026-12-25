@@ -1034,8 +1034,8 @@ impl App {
                 ui.checkbox(&mut p.show_sidebar, "show sidebar");
                 ui.checkbox(&mut p.sidebar_right, "on the right");
                 ui.checkbox(&mut p.show_playlists_in_sidebar, "show playlists");
-                ui.checkbox(&mut p.hide_playlist_names, "playlist names only on hover");
-                ui.add(egui::Slider::new(&mut p.sidebar_width, 150.0..=400.0).text("width"));
+                ui.add(egui::Slider::new(&mut p.sidebar_width, 0.0..=400.0).text("width"))
+                    .on_hover_text("drag it narrow to show only the covers");
                 ui.add(egui::Slider::new(&mut p.sidebar_cover, 16.0..=64.0).text("playlist image size"));
                 ui.horizontal(|ui| {
                     ui.label("selected tab color");
