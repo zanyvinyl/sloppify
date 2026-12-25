@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 enum Tab: String, CaseIterable {
@@ -363,43 +364,6 @@ struct TrackMenu: View {
     }
 }
 
-struct TrackList: View {
-    @EnvironmentObject var theme: Theme
-    @EnvironmentObject var player: Player
-    let title: String
-    let tracks: [Track]
-    var playlist: UUID? = nil
-
-    var body: some View {
-        List {
-            HStack(spacing: 12) {
-                pill("play", "play.fill") { if let f = tracks.first { player.play(f, from: tracks) } }
-                pill("shuffle", "shuffle") {
-                    if let f = tracks.randomElement() {
-                        player.shuffle = true
-                        player.play(f, from: tracks)
-                    }
-                }
-            }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            ForEach(tracks) { TrackRow(track: $0, list: tracks, playlist: playlist) }
-        }
-        .listStyle(.plain)
-        .navigationTitle(title)
-        .scrollContentBackground(.hidden)
-        .background(Backdrop(image: theme.data.background_image))
-    }
-
-    private func pill(_ title: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon).font(theme.font(15, .semibold)).frame(maxWidth: .infinity, minHeight: 44)
-                .background(theme.card, in: RoundedRectangle(cornerRadius: theme.rounding + 4))
-        }
-        .buttonStyle(Press())
-    }
-}
-
 struct LibraryView: View {
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var library: Library
@@ -525,6 +489,9 @@ struct PlaylistsView: View {
     @State private var naming = false
     @State private var name = ""
     @State private var renaming: UUID?
+    @State private var picking = false
+    @State private var picturing: UUID?
+    @State private var photo: PhotosPickerItem?
 
     var body: some View {
         List {
@@ -538,24 +505,23 @@ struct PlaylistsView: View {
                 NavigationLink {
                     PlaylistDetail(id: p.id)
                 } label: {
-                    HStack {
-                        if let file = p.image, let img = UIImage(contentsOfFile: Store.support.appendingPathComponent(file).path) {
-                            CoverImage(image: img, side: 36)
-                            Text(p.name)
-                        } else {
-                            Label(p.name, systemImage: "music.note.list")
-                        }
+                    HStack(spacing: 10) {
+                        PlaylistTile(name: p.name, image: PlaylistArt.load(p.image), side: 36)
+                        Text(p.name)
                         Spacer()
                         Text("\(p.tracks.count)").foregroundStyle(theme.muted)
                     }
                 }
                 .contextMenu {
                     Button("rename") { renaming = p.id; name = p.name; naming = true }
-                    Button("delete", role: .destructive) { library.playlists.removeAll { $0.id == p.id } }
+                    Button("set image...") { picturing = p.id; picking = true }
+                    if p.image != nil { Button("remove image") { library.setImage(p.id, nil) } }
+                    Divider()
+                    Button("delete playlist", role: .destructive) { library.deletePlaylist(p.id) }
                 }
                 .listRowBackground(Color.clear)
             }
-            .onDelete { library.playlists.remove(atOffsets: $0) }
+            .onDelete { rows in rows.map { library.playlists[$0].id }.forEach { library.deletePlaylist($0) } }
             if !library.serverLists.isEmpty {
                 Section("on the server") {
                     ForEach(library.serverLists) { l in
@@ -578,6 +544,17 @@ struct PlaylistsView: View {
         }
         .listStyle(.plain)
         .navigationTitle("playlists")
+        .photosPicker(isPresented: $picking, selection: $photo, matching: .images)
+        .onChange(of: photo) { _, item in
+            guard let item, let id = picturing else { return }
+            photo = nil
+            Task { @MainActor in
+                if let data = try? await item.loadTransferable(type: Data.self), let file = PlaylistArt.save(data) {
+                    library.setImage(id, file)
+                    Haptic.done()
+                }
+            }
+        }
         .task { if !library.server.isEmpty { await library.loadServerLists() } }
         .refreshable { await library.loadServerLists() }
         .toolbar {
