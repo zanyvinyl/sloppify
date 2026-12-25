@@ -33,6 +33,12 @@ final class Player: ObservableObject {
     private var listened: Double = 0
     private var scrobbled = false
     private var generation = 0
+    /// the song being lined up to follow this one without a gap
+    private var preparing: String?
+    private var lined: (track: Track, file: URL)?
+
+    private var gapless: Bool { UserDefaults.standard.object(forKey: "gapless") as? Bool ?? true }
+    private var groupSeamless: Bool { UserDefaults.standard.object(forKey: "groupSeamless") as? Bool ?? true }
     private var activity: Activity<PlayingAttributes>?
     private var shownLyric = ""
     private var accent: [Int] = [255, 146, 98]
@@ -54,6 +60,11 @@ final class Player: ObservableObject {
             } else {
                 self.next()
             }
+        }
+        av.onAdvance = { [weak self] in self?.advanced() }
+        av.onDropped = { [weak self] in
+            self?.preparing = nil
+            self?.lined = nil
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
@@ -85,9 +96,7 @@ final class Player: ObservableObject {
 
     func play(_ t: Track, from list: [Track]) {
         source = list
-        var rest = list.drop { $0.id != t.id }.dropFirst().map { $0 }
-        if shuffle { rest = list.filter { $0.id != t.id }.shuffled() }
-        queue = rest
+        queue = library.upNext(after: t, in: list, shuffle: shuffle)
         start(t)
     }
 
@@ -104,14 +113,22 @@ final class Player: ObservableObject {
     func toggleShuffle() {
         shuffle.toggle()
         if shuffle {
-            queue.shuffle()
-        } else if let c = current, let i = source.firstIndex(where: { $0.id == c.id }) {
-            queue = Array(source[(i + 1)...])
+            var keep: [Track] = []
+            // the rest of the current song's group still comes straight after it
+            if let c = current, let g = library.group(of: c.id) {
+                keep = Array(queue.prefix { library.groups[g].contains($0.id) })
+            }
+            queue = keep + library.units(Array(queue.dropFirst(keep.count))).shuffled().flatMap { $0 }
+        } else if let c = current, source.contains(where: { $0.id == c.id }) {
+            queue = library.upNext(after: c, in: source, shuffle: false)
         }
     }
 
     func next() {
-        if queue.isEmpty && repeatMode > 0 { queue = shuffle ? source.shuffled() : source }
+        if queue.isEmpty && repeatMode > 0 {
+            let blocks = library.units(source)
+            queue = (shuffle ? blocks.shuffled() : blocks).flatMap { $0 }
+        }
         if queue.isEmpty {
             setPlaying(false)
             seek(0)
@@ -157,10 +174,11 @@ final class Player: ObservableObject {
         island()
     }
 
-    private func start(_ t: Track) {
+    /// clears everything that belonged to the last song
+    private func reset(_ t: Track) {
         generation += 1
-        let gen = generation
-        av.stop()
+        preparing = nil
+        lined = nil
         current = t
         time = 0
         duration = t.duration
@@ -175,6 +193,12 @@ final class Player: ObservableObject {
         playing = true
         loading = true
         error = ""
+    }
+
+    private func start(_ t: Track) {
+        av.stop()
+        reset(t)
+        let gen = generation
         publish()
         // keeps the app alive while a server song downloads in the background
         // (it must be ended when the time runs out too, or iOS kills the app)
@@ -194,9 +218,13 @@ final class Player: ObservableObject {
                 return
             }
             guard gen == generation else { return }
+            let trim = gapless || (groupSeamless && library.group(of: t.id) != nil)
             do {
-                try av.load(file)
+                let cut = try await Task.detached { try Cut.make(file, trim: trim) }.value
+                guard gen == generation else { return }
+                av.load(cut)
             } catch {
+                guard gen == generation else { return }
                 loading = false
                 self.error = "this file cannot be played"
                 if !queue.isEmpty { next() } else { playing = false }
@@ -208,32 +236,86 @@ final class Player: ObservableObject {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 av.play()
             }
+            ready(t, file)
+        }
+    }
+
+    /// what to show and fetch once a song is playing
+    private func ready(_ t: Track, _ file: URL) {
+        let gen = generation
+        publish()
+        island()
+        if !library.stat(t.id).hidden { Task { await lastfm.nowPlaying(t) } }
+        // the next server song is fetched ahead so there is no wait
+        if let n = queue.first, n.isRemote { Task { _ = await library.fetch(n) } }
+        Task {
+            let c = await library.cover(t)
+            guard gen == generation else { return }
+            cover = c
+            coverColor = c?.vivid.map(Color.init(uiColor:))
             publish()
             island()
-            if !library.stat(t.id).hidden { Task { await lastfm.nowPlaying(t) } }
-            // the next server song is fetched ahead so there is no wait
-            if let n = queue.first, n.isRemote { Task { _ = await library.fetch(n) } }
+        }
+        Task {
+            let l = await Lyrics.find(t, file: file)
+            if gen == generation { lyrics = l }
+        }
+        if useAnimated {
             Task {
-                let c = await library.cover(t)
+                let a = await AnimatedCover.shared.files(artist: t.artist, album: t.album, title: t.title)
                 guard gen == generation else { return }
-                cover = c
-                coverColor = c?.vivid.map(Color.init(uiColor:))
+                animated = a
                 publish()
-                island()
-            }
-            Task {
-                let l = await Lyrics.find(t, file: file)
-                if gen == generation { lyrics = l }
-            }
-            if useAnimated {
-                Task {
-                    let a = await AnimatedCover.shared.files(artist: t.artist, album: t.album, title: t.title)
-                    guard gen == generation else { return }
-                    animated = a
-                    publish()
-                }
             }
         }
+    }
+
+    // MARK: gapless
+
+    /// the song that follows the current one, if the join should be seamless
+    private func following(_ c: Track) -> Track? {
+        if repeatMode == 0 && queue.isEmpty { return nil }
+        if repeatMode != 2 && queue.isEmpty {
+            let blocks = library.units(source)
+            queue = (shuffle ? blocks.shuffled() : blocks).flatMap { $0 }
+        }
+        guard let n = repeatMode == 2 ? c : queue.first else { return nil }
+        let grouped = groupSeamless && library.group(of: c.id) != nil && library.group(of: c.id) == library.group(of: n.id)
+        return gapless || grouped ? n : nil
+    }
+
+    /// lines the next song up near the end, and again if the queue has changed since
+    private func lineUp() {
+        guard !loading, let c = current, duration > 0 else { return }
+        let want = duration - time < 20 ? following(c) : nil
+        if want?.id == preparing { return }
+        av.dropQueued()
+        lined = nil
+        preparing = want?.id
+        guard let n = want else { return }
+        let gen = generation
+        let trim = gapless || groupSeamless
+        Task {
+            guard let file = await library.fetch(n),
+                  let cut = try? await Task.detached(operation: { try Cut.make(file, trim: trim) }).value,
+                  gen == generation, preparing == n.id else { return }
+            // a different sample rate cannot be joined; the song then starts the usual way
+            if av.queue(cut) { lined = (n, file) }
+        }
+    }
+
+    /// the lined-up song has taken over
+    private func advanced() {
+        guard let next = lined else { return }
+        if repeatMode != 2 {
+            if queue.first?.id == next.track.id { queue.removeFirst() }
+            if let c = current { history.append(c) }
+        }
+        reset(next.track)
+        loading = false
+        duration = av.duration
+        time = av.time
+        ready(next.track, next.file)
     }
 
     private func tick(_ t: Double) {
@@ -243,6 +325,7 @@ final class Player: ObservableObject {
             if step > 0 && step < 1 { listened += step }
         }
         time = t
+        lineUp()
         if !scrobbled, duration >= 30, listened >= min(duration * 0.5, 240), let c = current {
             scrobbled = true
             let at = started

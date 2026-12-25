@@ -218,6 +218,10 @@ struct TrackRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
+            if let g = library.group(of: track.id) {
+                // the little line that marks grouped songs
+                Capsule().fill(library.groupColor(g)).frame(width: 3, height: 40).padding(.trailing, -6)
+            }
             TrackCover(track: track)
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title).font(theme.font(16, .medium)).lineLimit(1)
@@ -287,6 +291,7 @@ struct TrackMenu: View {
     @State var maker = false
     @State var editing = false
     @State var equalizer = false
+    @State var grouping = false
 
     var body: some View {
         List {
@@ -321,6 +326,23 @@ struct TrackMenu: View {
                     dismiss()
                 }
             }
+            MenuRow(title: library.group(of: track.id) == nil ? "group with other songs" : "edit group", icon: "link") { grouping = true }
+            if let g = library.group(of: track.id) {
+                MenuRow(title: "take out of group", icon: "minus.circle") { library.removeFromGroup(track.id) }
+                Menu {
+                    ForEach(Array(Library.groupPalette.enumerated()), id: \.offset) { i, c in
+                        Button(c.name) { library.setGroupColor(g, i) }
+                    }
+                    Button("automatic color") { library.setGroupColor(g, nil) }
+                } label: {
+                    Label {
+                        Text("group line color")
+                    } icon: {
+                        Circle().fill(library.groupColor(g)).frame(width: 16, height: 16)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                }
+            }
             MenuRow(title: library.stat(track.id).liked ? "unlike" : "like", icon: library.stat(track.id).liked ? "heart.fill" : "heart") {
                 library.change(track.id) { $0.liked.toggle() }
             }
@@ -351,6 +373,7 @@ struct TrackMenu: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(theme.background)
         .sheet(isPresented: $info) { SongInfoView(track: track) }
+        .sheet(isPresented: $grouping) { GroupPicker(track: track) }
         .sheet(isPresented: $editing) { EditSongView(track: track) }
         .sheet(isPresented: $equalizer) { EqualizerView() }
         .fullScreenCover(isPresented: $maker) { LyricMakerView(track: track) }

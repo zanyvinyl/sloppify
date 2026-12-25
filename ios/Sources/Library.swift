@@ -54,6 +54,9 @@ final class Library: ObservableObject {
     @Published var server: String = UserDefaults.standard.string(forKey: "server") ?? ""
     @Published var password: String = UserDefaults.standard.string(forKey: "password") ?? ""
     @Published var status = ""
+    /// song groups, and the line colour picked for some of them (by the group's first song)
+    @Published var groups: [[String]] = Store.load("groups.json", []) { didSet { Store.save("groups.json", groups) } }
+    @Published var groupColors: [String: Int] = Store.load("groupcolors.json", [:]) { didSet { Store.save("groupcolors.json", groupColors) } }
     /// play counts, likes and "private" songs, by track id
     @Published var stats: [String: Stat] = Store.load("stats.json", [:]) { didSet { Store.save("stats.json", stats) } }
 

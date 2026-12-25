@@ -79,6 +79,8 @@ struct SettingsView: View {
     @AppStorage("haptics") private var haptics = true
     @AppStorage("island") private var island = true
     @AppStorage("animated") private var animated = true
+    @AppStorage("gapless") private var gapless = true
+    @AppStorage("groupSeamless") private var groupSeamless = true
     @State private var query = ""
     @State private var look = false
     @State private var equalizer = false
@@ -184,8 +186,10 @@ struct SettingsView: View {
                 }
                 .listRowBackground(theme.card)
             }
-            if show("haptic vibration dynamic island live activity animated cover lock screen") {
+            if show("gapless gap groups haptic vibration dynamic island live activity animated cover lock screen") {
                 Section("phone") {
+                    Toggle("gapless playback", isOn: $gapless)
+                    Toggle("no gap inside groups", isOn: $groupSeamless)
                     Toggle("haptics", isOn: $haptics)
                     Toggle("Dynamic Island and lyrics card", isOn: $island).onChange(of: island) { _, _ in player.island() }
                     Toggle("animated album covers", isOn: $animated)
