@@ -1,6 +1,8 @@
 name: ios
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
   push:
     branches: ["**"]
     tags: ["v*"]

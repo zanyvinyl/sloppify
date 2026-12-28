@@ -160,6 +160,7 @@ impl App {
 
     fn settings_playback(&mut self, ui: &mut egui::Ui) {
         self.section("playback").show(ui, |ui| {
+            self.output_picker(ui);
             if ui.checkbox(&mut self.settings.gapless, "gapless playback").changed() {
                 self.settings_dirty = true;
             }
@@ -190,6 +191,35 @@ impl App {
             }
         });
         ui.add_space(8.0);
+    }
+
+    /// which speakers or headphones to play on
+    fn output_picker(&mut self, ui: &mut egui::Ui) {
+        const SYSTEM: &str = "system default";
+        let now = self.settings.output_device.clone();
+        let mut pick = now.clone();
+        let mut opened = false;
+        ui.horizontal(|ui| {
+            ui.label("play on");
+            let shown = if now.is_empty() { SYSTEM } else { &now };
+            let list = egui::ComboBox::from_id_salt("output_device").width(280.0).selected_text(shown).truncate().show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, String::new(), SYSTEM);
+                for d in &self.devices {
+                    ui.selectable_value(&mut pick, d.clone(), d);
+                }
+                // one that is unplugged stays chosen, and is used again when it is back
+                if !now.is_empty() && !self.devices.contains(&now) {
+                    ui.selectable_value(&mut pick, now.clone(), format!("{now} (not connected)"));
+                }
+            });
+            opened = list.response.clicked();
+        });
+        if opened {
+            self.load_devices();
+        }
+        if pick != now {
+            self.set_output(pick);
+        }
     }
 
     fn settings_equalizer(&mut self, ui: &mut egui::Ui) {

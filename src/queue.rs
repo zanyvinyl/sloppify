@@ -201,6 +201,15 @@ impl Queue {
         }
     }
 
+    /// The file of a song is somewhere else now.
+    pub fn replace(&mut self, old: &str, new: &Song) {
+        for t in self.current.iter_mut().chain(&mut self.context).chain(&mut self.original).chain(&mut self.user) {
+            if t.path == old {
+                *t = new.clone();
+            }
+        }
+    }
+
     pub fn upcoming(&self) -> &[Song] {
         match self.pos {
             Some(p) if p + 1 < self.context.len() => &self.context[p + 1..],
@@ -356,6 +365,18 @@ mod tests {
         assert_eq!(q.upcoming().len(), 19);
         q.set_shuffle(false);
         assert_eq!(q.next(false).unwrap().path, "/6");
+    }
+
+    #[test]
+    fn a_moved_song_stays_in_the_queue() {
+        let mut q = Queue::default();
+        q.play_context(tracks(3), 0);
+        q.enqueue(song("/2"));
+        q.replace("/2", &song("/new"));
+        q.replace("/0", &song("/first"));
+        assert_eq!(q.current.as_ref().unwrap().path, "/first");
+        let order: Vec<String> = std::iter::from_fn(|| q.next(false)).map(|t| t.path.clone()).collect();
+        assert_eq!(order, ["/new", "/1", "/new"]);
     }
 
     #[test]

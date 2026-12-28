@@ -20,6 +20,15 @@ import com.google.common.util.concurrent.ListenableFuture
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
 
+    companion object {
+        private var running: ExoPlayer? = null
+
+        /** for the sleep timer: the player itself stops exactly between two songs */
+        fun stopAfterSong(on: Boolean) {
+            running?.pauseAtEndOfMediaItems = on
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         Library.init(this)
@@ -38,6 +47,7 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        running = player
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         session = MediaSession.Builder(this, player)
             .setSessionActivity(open)
@@ -57,6 +67,7 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onDestroy() {
+        running = null
         session?.run {
             player.release()
             release()

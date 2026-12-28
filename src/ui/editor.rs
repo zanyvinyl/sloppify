@@ -1,6 +1,6 @@
 //! The editor: one window with a list of pages, the settings of the chosen page, undo and redo.
 //! What is clicked in the app itself (and the elements on top of it) is handled in `edit.rs`.
-use super::controls::{self as ctl, choice, color, group, hint, icon_button, page_tab, pill, slide, toggle, Follow, Picked, MUTED, TEXT};
+use super::controls::{self as ctl, choice, color, group, hint, icon_button, page_tab, pill, slide, toggle, Follow, Picked, muted, text};
 use super::edit::label_of;
 use crate::app::{App, Region};
 use crate::config::{Glow, Sticker, UiProfile};
@@ -245,6 +245,8 @@ impl App {
             at.x += screen.width() - self.editor.screen;
         }
         self.editor.screen = screen.width();
+        // the same background as the app, and it changes along while the colour is being picked
+        ctl::follow_theme(self.ui.background, self.ui.text, self.ui.muted);
         let accent = ctl::accent(self.ui.accent);
         let before = self.ui.clone();
         // above the elements that are in front of everything, but below hints
@@ -255,14 +257,14 @@ impl App {
             .show(ctx, |ui| {
                 ctl::dress(ui, accent);
                 let shadow = egui::Shadow { offset: vec2(0.0, 8.0), blur: 28.0, spread: 0.0, color: Color32::from_black_alpha(130) };
-                egui::Frame::none().fill(ctl::BG).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, ctl::LINE)).shadow(shadow).show(ui, |ui| {
+                egui::Frame::none().fill(ctl::bg()).rounding(12.0).stroke(egui::Stroke::new(1.0_f32, ctl::line())).shadow(shadow).show(ui, |ui| {
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     let head = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
                     self.editor_header(&mut part(ui, head.shrink2(vec2(12.0, 8.0)), true), !saved);
                     if self.editor.collapsed {
                         return;
                     }
-                    let line = egui::Stroke::new(1.0_f32, ctl::LINE);
+                    let line = egui::Stroke::new(1.0_f32, ctl::line());
                     ui.painter().hline(rect.x_range(), head.bottom(), line);
                     let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - FOOTER), rect.max);
                     ui.painter().hline(rect.x_range(), foot.top(), line);
@@ -290,7 +292,7 @@ impl App {
                     if let (true, Some(p)) = (grip.dragged(), grip.interact_pointer_pos()) {
                         self.editor.size = (p - rect.min + vec2(5.0, 5.0)).clamp(SMALLEST.min(room), room);
                     }
-                    let stroke = egui::Stroke::new(1.5_f32, if grip.hovered() || grip.dragged() { TEXT } else { MUTED });
+                    let stroke = egui::Stroke::new(1.5_f32, if grip.hovered() || grip.dragged() { text() } else { muted() });
                     for d in [5.0, 9.0] {
                         ui.painter().line_segment([rect.max - vec2(d + 4.0, 5.0), rect.max - vec2(5.0, d + 4.0)], stroke);
                     }
@@ -316,7 +318,7 @@ impl App {
         if room > 40.0 {
             ui.scope(|ui| {
                 ui.set_max_width(room);
-                ui.add(egui::Label::new(RichText::new(note).small().color(MUTED)).truncate());
+                ui.add(egui::Label::new(RichText::new(note).small().color(muted())).truncate());
             });
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -346,7 +348,7 @@ impl App {
         let mut go = None;
         let mut list = |ui: &mut Ui, title: &str, pages: &[(Region, &str, &str)]| {
             ui.add_space(4.0);
-            ui.label(RichText::new(title).small().color(MUTED));
+            ui.label(RichText::new(title).small().color(muted()));
             for (target, icon, label) in pages {
                 if page_tab(ui, page == *target, icon, label) {
                     go = Some(target.clone());
@@ -375,7 +377,7 @@ impl App {
     }
 
     fn editor_footer(&mut self, ui: &mut Ui, unsaved: bool) {
-        ui.label(RichText::new("profile").color(MUTED));
+        ui.label(RichText::new("profile").color(muted()));
         ui.add(egui::TextEdit::singleline(&mut self.profile_name).id(Id::new("editor_profile")).hint_text("name").desired_width(150.0).margin(vec2(8.0, 5.0)));
         let new = !self.profiles.iter().any(|p| p.name == self.profile_name.trim());
         if pill(ui, unsaved || new, if new { "save as new" } else { "save" }).clicked() {
@@ -717,9 +719,9 @@ impl App {
                     ui.painter().rect(rect, 7.0, fill, ring);
                     for (i, name) in ["play", "settings"].into_iter().enumerate() {
                         let at = pos2(rect.center().x + (i as f32 - 0.5) * 21.0, rect.top() + 19.0);
-                        super::icons::paint_in(ui.painter(), key, name, at, 7.5, TEXT);
+                        super::icons::paint_in(ui.painter(), key, name, at, 7.5, text());
                     }
-                    ui.painter().text(pos2(rect.center().x, rect.bottom() - 5.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), if on { TEXT } else { MUTED });
+                    ui.painter().text(pos2(rect.center().x, rect.bottom() - 5.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), if on { text() } else { muted() });
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.ui.icon_pack = key.to_string();
                     }
@@ -745,7 +747,7 @@ impl App {
                             let size = vec2(w as f32 * fit, h as f32 * fit);
                             egui::Image::new((id, size)).paint_at(ui, Rect::from_center_size(rect.center(), size));
                         }
-                        None => super::icons::paint_icon(ui.painter(), name, rect.center(), 8.5, TEXT),
+                        None => super::icons::paint_icon(ui.painter(), name, rect.center(), 8.5, text()),
                     }
                     if resp.on_hover_text(name.replace('_', " ")).on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.edit_target = Region::Icon(name.to_string());

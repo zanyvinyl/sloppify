@@ -507,7 +507,7 @@ struct SearchView: View {
 
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespaces)
-        let hits = q.isEmpty ? [] : library.all.filter { "\($0.title) \($0.artist) \($0.album)".localizedStandardContains(q) }
+        let hits = q.isEmpty ? [] : library.all.filter { $0.matches(q) }
         List(hits) { TrackRow(track: $0, list: hits) }
             .listStyle(.plain)
             .scrollDismissesKeyboard(.immediately)
@@ -527,11 +527,12 @@ struct PlaylistsView: View {
     @State private var renaming: UUID?
     @State private var picking = false
     @State private var picturing: UUID?
+    @State private var importing = false
     @State private var photo: PhotosPickerItem?
 
     var body: some View {
         List {
-            NavigationLink { TrackList(title: "liked", tracks: library.liked) } label: { Label("liked", systemImage: "heart.fill") }
+            NavigationLink { TrackList(title: "liked", tracks: library.liked, exports: true) } label: { Label("liked", systemImage: "heart.fill") }
                 .listRowBackground(Color.clear)
             NavigationLink { TrackList(title: "most played", tracks: library.mostPlayed) } label: { Label("most played", systemImage: "chart.bar.fill") }
                 .listRowBackground(Color.clear)
@@ -594,8 +595,14 @@ struct PlaylistsView: View {
         .task { if !library.server.isEmpty { await library.loadServerLists() } }
         .refreshable { await library.loadServerLists() }
         .toolbar {
-            Button { renaming = nil; name = ""; naming = true } label: { Image(systemName: "plus") }
+            Menu {
+                Button("new playlist") { renaming = nil; name = ""; naming = true }
+                Button("import a playlist file") { importing = true }
+            } label: {
+                Image(systemName: "plus")
+            }
         }
+        .modifier(PlaylistImporter(open: $importing))
         .alert("playlist name", isPresented: $naming) {
             TextField("name", text: $name)
             Button("save") {

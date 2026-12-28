@@ -14,6 +14,8 @@ pub enum Kind {
     SaveLrc,
     IconPack,
     SaveIconPack,
+    Playlist,
+    SavePlaylist,
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -61,6 +63,8 @@ pub fn applescript(kind: Kind) -> String {
         Kind::Folder => ("choose a music folder", None),
         Kind::IconPack => ("choose an icon pack", Some("\"zico\"")),
         Kind::SaveIconPack => ("save icon pack", None),
+        Kind::Playlist => ("choose a playlist file", Some("\"m3u\", \"m3u8\", \"csv\", \"txt\"")),
+        Kind::SavePlaylist => ("save playlist", None),
     };
     match kind {
         Kind::Folder => format!("POSIX path of (choose folder with prompt \"{title}\")"),
@@ -68,6 +72,7 @@ pub fn applescript(kind: Kind) -> String {
         Kind::SaveTtml => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.ttml\")"),
         Kind::SaveLrc => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"lyrics.lrc\")"),
         Kind::SaveIconPack => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"icons.zico\")"),
+        Kind::SavePlaylist => format!("POSIX path of (choose file name with prompt \"{title}\" default name \"playlist.m3u8\")"),
         _ => format!("POSIX path of (choose file with prompt \"{title}\" of type {{{}}})", types.unwrap_or("")),
     }
 }
@@ -104,6 +109,8 @@ pub fn powershell_script(kind: Kind) -> String {
         Kind::Folder => ("choose a music folder", ""),
         Kind::IconPack => ("choose an icon pack", "Icon packs|*.zico"),
         Kind::SaveIconPack => ("save icon pack", "Icon packs|*.zico"),
+        Kind::Playlist => ("choose a playlist file", "Playlists|*.m3u;*.m3u8;*.csv;*.txt"),
+        Kind::SavePlaylist => ("save playlist", "Playlists|*.m3u8;*.m3u"),
     };
     // UTF-8 output keeps paths with accents or other alphabets intact; the invisible top-most form makes the dialog appear in front
     let head = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;\
@@ -116,6 +123,11 @@ if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.SelectedPath}}"
         Kind::SaveIconPack => format!(
             "$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='{title}';$d.Filter='{filter}';\
 $d.FileName='icons.zico';$d.DefaultExt='zico';$d.OverwritePrompt=$true;\
+if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
+        ),
+        Kind::SavePlaylist => format!(
+            "$d=New-Object System.Windows.Forms.SaveFileDialog;$d.Title='{title}';$d.Filter='{filter}';\
+$d.FileName='playlist.m3u8';$d.DefaultExt='m3u8';$d.OverwritePrompt=$true;\
 if($d.ShowDialog($o) -eq 'OK'){{Write-Output $d.FileName}}"
         ),
         Kind::SaveProfile => format!(
@@ -225,6 +237,18 @@ fn pick_unix(kind: Kind) -> Result<Option<String>, String> {
             vec!["--getsavefilename".into(), format!("{home}/icons.zico")],
             "*.zico|icon packs",
         ),
+        Kind::Playlist => (
+            "choose a playlist file",
+            vec!["--file-filter=Playlists | *.m3u *.m3u8 *.csv *.txt".into()],
+            vec!["--getopenfilename".into(), home.clone()],
+            "*.m3u *.m3u8 *.csv *.txt|Playlists",
+        ),
+        Kind::SavePlaylist => (
+            "save playlist",
+            vec!["--save".into(), "--confirm-overwrite".into(), format!("--filename={home}/playlist.m3u8")],
+            vec!["--getsavefilename".into(), format!("{home}/playlist.m3u8")],
+            "*.m3u8|Playlists",
+        ),
     };
     let mut zen = vec!["--file-selection".to_string(), format!("--title={title}")];
     zen.extend(zen_extra);
@@ -252,7 +276,7 @@ mod tests {
         assert!(applescript(Kind::Folder).contains("choose folder"));
         let save = applescript(Kind::SaveProfile);
         assert!(save.contains("choose file name") && save.contains("profile.zcfg"));
-        for k in [Kind::Image, Kind::Media, Kind::Lyrics, Kind::Font, Kind::Audio, Kind::Profile, Kind::SaveProfile, Kind::Folder] {
+        for k in [Kind::Image, Kind::Media, Kind::Lyrics, Kind::Font, Kind::Audio, Kind::Profile, Kind::SaveProfile, Kind::Folder, Kind::Playlist, Kind::SavePlaylist] {
             let sc = applescript(k);
             assert_eq!(sc.matches('"').count() % 2, 0, "unbalanced quotes in {sc}");
             assert_eq!(sc.matches('(').count(), sc.matches(')').count());
@@ -269,7 +293,7 @@ mod tests {
         let save = powershell_script(Kind::SaveProfile);
         assert!(save.contains("SaveFileDialog") && save.contains("profile.zcfg") && save.contains("OverwritePrompt"));
         // quotes inside the single-quoted PowerShell strings would break the script
-        for k in [Kind::Image, Kind::Media, Kind::Lyrics, Kind::Font, Kind::Audio, Kind::Profile, Kind::SaveProfile, Kind::Folder] {
+        for k in [Kind::Image, Kind::Media, Kind::Lyrics, Kind::Font, Kind::Audio, Kind::Profile, Kind::SaveProfile, Kind::Folder, Kind::Playlist, Kind::SavePlaylist] {
             let sc = powershell_script(k);
             assert_eq!(sc.matches('\'').count() % 2, 0, "unbalanced quotes in {sc}");
         }

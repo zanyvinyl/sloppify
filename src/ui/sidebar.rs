@@ -172,6 +172,9 @@ impl App {
                         if self.icon_button(ui, "plus", 24.0, muted).on_hover_text("new playlist").clicked() {
                             self.new_playlist = Some(String::new());
                         }
+                        if ui.small_button("import").on_hover_text(super::IMPORT_TIP).clicked() {
+                            self.import_playlist_dialog();
+                        }
                     });
                 });
             }
@@ -285,6 +288,10 @@ impl App {
                         }
                         if has_image && ui.button("remove image").clicked() {
                             acts.push(Act::ClearPlaylistImage(i));
+                            ui.close_menu();
+                        }
+                        if ui.button("export...").clicked() {
+                            acts.push(Act::ExportPlaylist(Some(i)));
                             ui.close_menu();
                         }
                         ui.separator();

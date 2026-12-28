@@ -63,7 +63,7 @@ fn sample(ctx: &egui::Context, path: &str, name: &str, budget: &mut u32) -> Opti
 
 impl App {
     pub(super) fn font_picker(&mut self, ui: &mut egui::Ui) {
-        let (text, muted, accent) = (super::controls::TEXT, super::controls::MUTED, ui.visuals().selection.bg_fill);
+        let (text, muted, accent) = (super::controls::text(), super::controls::muted(), ui.visuals().selection.bg_fill);
         let surface = ui.visuals().widgets.inactive.bg_fill;
         let rounding = 7.0;
         let current = match self.ui.font_path.as_str() {

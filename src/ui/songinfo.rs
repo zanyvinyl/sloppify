@@ -123,6 +123,9 @@ impl App {
         if t.track_no > 0 {
             rows.push(("track", t.track_no.to_string()));
         }
+        if t.disc_no > 0 {
+            rows.push(("disc", t.disc_no.to_string()));
+        }
         if t.year > 0 {
             rows.push(("year", t.year.to_string()));
         }

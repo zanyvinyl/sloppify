@@ -227,7 +227,12 @@ impl App {
                                 self.playlists_dirty = true;
                             }
                         }
+                        if ui.small_button("export...").on_hover_text("save as .m3u8 for other players").clicked() {
+                            acts.push(Act::ExportPlaylist(Some(i)));
+                        }
                     });
+                } else if self.view == View::Liked && !self.playlists.liked.is_empty() && ui.small_button("export...").clicked() {
+                    acts.push(Act::ExportPlaylist(None));
                 }
             });
             if wide {
@@ -642,7 +647,7 @@ impl App {
         let rounding = self.ui.rounding;
         let mut goto = None;
         let list: Vec<usize> = (0..self.albums.len())
-            .filter(|&i| q.is_empty() || self.albums[i].name.to_lowercase().contains(&q) || self.albums[i].artist.to_lowercase().contains(&q))
+            .filter(|&i| q.is_empty() || crate::library::has_words(&format!("{} {}", self.albums[i].name, self.albums[i].artist).to_lowercase(), &q.split_whitespace().collect::<Vec<_>>()))
             .collect();
         if list.is_empty() && !q.is_empty() {
             ui.label(RichText::new("no albums match the search").color(muted));
@@ -754,7 +759,12 @@ impl App {
         ui.label(RichText::new(self.app_name()).heading().strong());
         ui.add_space(8.0);
         egui::ScrollArea::vertical().id_salt("home_scroll").show(ui, |ui| {
-            ui.label(RichText::new("playlists").strong().color(muted));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("playlists").strong().color(muted));
+                if ui.small_button("import").on_hover_text(super::IMPORT_TIP).clicked() {
+                    self.import_playlist_dialog();
+                }
+            });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(16.0);
@@ -835,7 +845,7 @@ impl App {
                 let n = ui.painter().text(
                     egui::pos2(rect.right() - 12.0, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    super::count(a.count, "song"),
+                    super::count(a.songs.len(), "song"),
                     FontId::proportional(12.0),
                     muted,
                 );

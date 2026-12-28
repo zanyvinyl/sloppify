@@ -9,6 +9,9 @@ use walkdir::WalkDir;
 
 const EXTS: [&str; 6] = ["mp3", "flac", "ogg", "wav", "m4a", "aac"];
 
+/// Goes up when more is read from the files than before: songs kept from an older version are then read once more.
+const READS: u32 = 1;
+
 /// A song as the library, the queue, the server and the background threads hold it: one copy, shared.
 pub type Song = Arc<Track>;
 
@@ -24,9 +27,15 @@ pub struct Track {
     #[serde(default)]
     pub album_artist_raw: String,
     pub track_no: u32,
+    /// which disc of the album it is on (0: the file does not say)
+    #[serde(default)]
+    pub disc_no: u32,
     pub year: u32,
     pub duration: u32,
     pub mtime: u64,
+    /// what was read from the file, see `READS`
+    #[serde(default)]
+    pub reads: u32,
     #[serde(skip)]
     pub hay: String,
     #[serde(skip)]
@@ -34,9 +43,14 @@ pub struct Track {
 }
 
 pub fn fix_artist(s: &str, enabled: bool, keep: &[String]) -> String {
+    split_artist(s, enabled, keep).join(", ")
+}
+
+/// The artists in a tag like "Artist1/Artist2", except for names in `keep` that have a slash themselves.
+fn split_artist(s: &str, enabled: bool, keep: &[String]) -> Vec<String> {
     let s = s.trim();
     if !enabled || !s.contains('/') {
-        return s.to_string();
+        return vec![s.to_string()];
     }
     let mut tmp = s.to_string();
     for k in keep.iter().filter(|k| k.contains('/')) {
@@ -44,13 +58,46 @@ pub fn fix_artist(s: &str, enabled: bool, keep: &[String]) -> String {
             tmp = tmp.replace(&v, &v.replace('/', "\u{1}"));
         }
     }
-    let joined = tmp
-        .split('/')
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    joined.replace('\u{1}', "/")
+    tmp.split('/').map(|p| p.trim().replace('\u{1}', "/")).filter(|p| !p.is_empty()).collect()
+}
+
+/// Whether every word is somewhere in the title, artist or album. Both have to be in lower case.
+pub fn has_words(hay: &str, words: &[&str]) -> bool {
+    words.iter().all(|w| hay.contains(w))
+}
+
+/// Who each song belongs to on the artists page: a song by several artists is listed under all of them.
+/// "A, B" may be two artists or one name with a comma ("Tyler, The Creator"), so it is only taken apart where one of
+/// the parts has songs of its own.
+pub fn artists_of(tracks: &[Song], enabled: bool, keep: &[String]) -> Vec<Vec<String>> {
+    if !enabled {
+        return tracks.iter().map(|t| vec![t.artist.clone()]).collect();
+    }
+    let mut all: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| {
+            let raw = if t.artist_raw.is_empty() { &t.artist } else { &t.artist_raw };
+            let parts = split_artist(raw, true, keep);
+            parts.iter().flat_map(|p| p.split(';')).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+        })
+        .collect();
+    let known: std::collections::HashSet<String> = all.iter().flatten().filter(|n| !n.contains(", ")).cloned().collect();
+    for names in all.iter_mut() {
+        let mut out: Vec<String> = Vec::with_capacity(names.len());
+        for n in names.drain(..) {
+            let parts: Vec<&str> = n.split(", ").map(str::trim).filter(|p| !p.is_empty()).collect();
+            let whole = parts.len() < 2 || keep.iter().any(|k| k.eq_ignore_ascii_case(&n)) || !parts.iter().any(|p| known.contains(*p));
+            if whole {
+                out.push(n);
+            } else {
+                out.extend(parts.into_iter().map(String::from));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|n| seen.insert(n.clone()));
+        *names = out;
+    }
+    all
 }
 
 impl Track {
@@ -72,6 +119,11 @@ impl Track {
         !self.hay.is_empty() && same(&self.artist_raw, &self.artist) && same(&self.album_artist_raw, &self.album_artist)
     }
 
+    /// the disc it is on: songs that do not say are on the first one, with those that say so
+    pub fn disc(&self) -> u32 {
+        self.disc_no.max(1)
+    }
+
     pub fn first_artist(&self) -> String {
         self.artist.split(", ").next().unwrap_or("").to_string()
     }
@@ -79,9 +131,10 @@ impl Track {
     pub fn finalize(&mut self) {
         self.hay = format!("{} {} {}", self.title, self.artist, self.album).to_lowercase();
         self.sort_key = format!(
-            "{}\u{1}{}\u{1}{:04}\u{1}{}",
+            "{}\u{1}{}\u{1}{:03}{:04}\u{1}{}",
             self.shown_album_artist().to_lowercase(),
             self.album.to_lowercase(),
+            self.disc(),
             self.track_no,
             self.title.to_lowercase()
         );
@@ -157,6 +210,7 @@ fn read_track(path: &Path, mt: u64) -> Track {
         artist: "Unknown Artist".into(),
         album: String::new(),
         mtime: mt,
+        reads: READS,
         ..Default::default()
     };
     if let Some(tagged) = read_tags(path) {
@@ -179,6 +233,7 @@ fn read_track(path: &Path, mt: u64) -> Track {
                 t.album_artist = v.trim().to_string();
             }
             t.track_no = tag.track().unwrap_or(0);
+            t.disc_no = tag.disk().unwrap_or(0);
             t.year = tag.year().unwrap_or(0);
         }
     }
@@ -233,7 +288,7 @@ pub fn scan(
             return;
         }
         match cache.get(key.as_ref()) {
-            Some(c) if c.mtime == mt => {
+            Some(c) if c.mtime == mt && c.reads == READS => {
                 out.push(c.clone());
                 if out.len() % 500 == 0 {
                     progress(out.len());
@@ -470,6 +525,40 @@ mod tests {
         a.apply_fix(true, &[]);
         b.apply_fix(true, &[]);
         assert_eq!(a.album_key(), b.album_key());
+    }
+
+    #[test]
+    fn discs_play_one_after_the_other() {
+        let song = |disc_no, track_no| {
+            let mut t = Track { title: format!("{disc_no}-{track_no}"), album: "A".into(), artist: "B".into(), disc_no, track_no, ..Default::default() };
+            t.finalize();
+            t
+        };
+        // (the first disc is not always marked as such)
+        let mut all = vec![song(2, 1), song(1, 2), song(2, 2), song(0, 1), song(1, 12)];
+        all.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        assert_eq!(all.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["0-1", "1-2", "1-12", "2-1", "2-2"]);
+    }
+
+    #[test]
+    fn songs_are_listed_under_each_of_their_artists() {
+        let keep = vec!["AC/DC".to_string()];
+        let song = |artist: &str| {
+            let mut t = Track { artist: artist.into(), ..Default::default() };
+            t.apply_fix(true, &keep);
+            Song::new(t)
+        };
+        let songs = ["Kanye West", "Kanye West/Pharrell", "Kanye West, Rihanna", "Tyler, The Creator", "AC/DC", "X; Y", "Kanye West/Kanye West"].map(song);
+        let want: [&[&str]; 7] = [&["Kanye West"], &["Kanye West", "Pharrell"], &["Kanye West", "Rihanna"], &["Tyler, The Creator"], &["AC/DC"], &["X", "Y"], &["Kanye West"]];
+        assert_eq!(artists_of(&songs, true, &keep), want);
+        assert_eq!(artists_of(&songs[1..2], false, &keep), [["Kanye West, Pharrell"]]);
+    }
+
+    #[test]
+    fn words_are_found_in_any_order() {
+        let t = "stronger kanye west graduation";
+        assert!(has_words(t, &["kanye", "stronger"]) && has_words(t, &[]));
+        assert!(!has_words(t, &["kanye", "heartless"]));
     }
 
     #[test]

@@ -28,8 +28,10 @@ fun NowPlaying(close: () -> Unit) {
     var dragging by remember { mutableStateOf<Float?>(null) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = close) { Icon(Icons.Filled.KeyboardArrowDown, "close") }
+                Spacer(Modifier.weight(1f))
+                SleepButton()
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 if (showLyrics) LyricsView() else Cover(t, Modifier.fillMaxWidth().aspectRatio(1f, matchHeightConstraintsFirst = false), side = 640)
@@ -90,6 +92,30 @@ fun NowPlaying(close: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SleepButton() {
+    var open by remember { mutableStateOf(false) }
+    val on = Playing.sleepAt > 0 || Playing.sleepAfterSong
+    // (reading the position keeps the time that is left up to date)
+    val left = if (Playing.sleepAt > 0 && Playing.position >= 0) (Playing.sleepAt - System.currentTimeMillis()).coerceAtLeast(0) else 0
+    if (Playing.sleepAt > 0) Text(clock(left), style = MaterialTheme.typography.bodySmall)
+    if (Playing.sleepAfterSong) Text("after this song", style = MaterialTheme.typography.bodySmall)
+    Box {
+        IconButton(onClick = { open = true }) {
+            Icon(Icons.Filled.Bedtime, "sleep timer", tint = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            fun pick(minutes: Int) {
+                Playing.sleep(minutes)
+                open = false
+            }
+            for (m in listOf(15, 30, 45, 60, 90)) DropdownMenuItem(text = { Text("stop in $m minutes") }, onClick = { pick(m) })
+            DropdownMenuItem(text = { Text("stop after this song") }, onClick = { pick(0) })
+            if (on) DropdownMenuItem(text = { Text("turn off") }, onClick = { Playing.cancelSleep(); open = false })
         }
     }
 }

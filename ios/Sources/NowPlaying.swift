@@ -186,12 +186,31 @@ struct NowPlayingView: View {
                 Spacer()
                 RoutePicker().frame(width: 44, height: 44)
                 Spacer()
+                sleepMenu
+                Spacer()
                 button("edit", "slider.horizontal.3", 20) { look = true }
                 Spacer()
                 button("queue", "list.bullet", 20) { showQueue = true }
             }
             .padding(.horizontal, 30)
         }
+    }
+
+    private var sleepMenu: some View {
+        let on = player.sleepAt != nil || player.sleepAfterSong
+        return Menu {
+            if let at = player.sleepAt { Text("stops at \(at.formatted(date: .omitted, time: .shortened))") }
+            if player.sleepAfterSong { Text("stops after this song") }
+            ForEach([15, 30, 45, 60, 90], id: \.self) { m in
+                Button("stop in \(m) minutes") { player.sleep(minutes: m) }
+            }
+            Button("stop after this song") { player.sleepAfterThisSong() }
+            if on { Button("turn off", role: .destructive) { player.cancelSleep() } }
+        } label: {
+            Image(systemName: on ? "moon.zzz.fill" : "moon.zzz").font(.system(size: 20))
+                .frame(width: 44, height: 44).foregroundStyle(on ? accent : .white)
+        }
+        .accessibilityLabel("sleep timer")
     }
 
     private func button(_ name: String, _ icon: String, _ size: CGFloat, _ lit: Bool = false, _ action: @escaping () -> Void) -> some View {

@@ -10,6 +10,8 @@ struct Track: Codable, Identifiable, Hashable {
     var artist = ""
     var album = ""
     var trackNo = 0
+    /// (optional so songs saved by earlier versions still load; those are read once more)
+    var disc: Int? = nil
     var duration: Double = 0
     var ext = "mp3"
     var remote: String? = nil
@@ -111,9 +113,12 @@ final class Library: ObservableObject {
         status = "disconnected"
     }
 
+    /// the password was wrong: asking again by itself would only make the server lock this phone out for longer
+    private var refused = false
+
     /// notices when the server goes away or comes back
     func ping() async {
-        guard !disconnected, !server.isEmpty, !busy, let url = URL(string: base + "/api/playlists") else { return }
+        guard !disconnected, !refused, !server.isEmpty, !busy, let url = URL(string: base + "/api/playlists") else { return }
         let up = await Net.get(url, headers: auth, timeout: 5) != nil
         if up && !online {
             await sync()
@@ -168,12 +173,12 @@ final class Library: ObservableObject {
 
     var albums: [(name: String, artist: String, tracks: [Track])] {
         Dictionary(grouping: all.filter { !$0.album.isEmpty }, by: { $0.album })
-            .map { (name: $0.key, artist: $0.value[0].artist, tracks: $0.value.sorted { $0.trackNo < $1.trackNo }) }
+            .map { (name: $0.key, artist: $0.value[0].artist, tracks: $0.value.sorted { $0.comes(before: $1) }) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     var artists: [(name: String, tracks: [Track])] {
-        Dictionary(grouping: all, by: { $0.artist })
+        Self.byArtist(all)
             .map { (name: $0.key, tracks: $0.value) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -216,13 +221,25 @@ final class Library: ObservableObject {
         let known = Dictionary(local.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [Track] = []
         for (i, p) in files.enumerated() {
-            if let t = known[p] { out.append(t); continue }
+            if let t = known[p], t.disc != nil { out.append(t); continue }
             status = "reading \(i + 1) of \(files.count)"
             out.append(await Self.read(root.appendingPathComponent(p), id: p))
         }
         local = out.map(applied)
         status = ""
         Store.save("library.json", local)
+    }
+
+    /// the number in a tag like "2" or "2/3", or in the bytes that .m4a files keep it in
+    nonisolated private static func number(_ item: AVMetadataItem) async -> Int? {
+        let text = (try? await item.load(.stringValue)) ?? nil
+        if let text, let n = Int((text.split(separator: "/").first ?? "").trimmingCharacters(in: .whitespaces)) { return n }
+        let data = (try? await item.load(.dataValue)) ?? nil
+        if let data, data.count >= 4 {
+            let b = [UInt8](data.prefix(4))
+            return Int(b[2]) << 8 | Int(b[3])
+        }
+        return nil
     }
 
     nonisolated static func read(_ url: URL, id: String) async -> Track {
@@ -238,6 +255,13 @@ final class Library: ObservableObject {
             case .commonKeyAlbumName: t.album = value
             default: break
             }
+        }
+        // (called TPOS, disk, disc or DISCNUMBER, depending on the kind of file)
+        t.disc = 1
+        for item in (try? await asset.load(.metadata)) ?? [] {
+            let name = (item.identifier?.rawValue ?? "").lowercased()
+            guard name.hasSuffix("tpos") || name.hasSuffix("disk") || name.hasSuffix("disc") || name.hasSuffix("discnumber") else { continue }
+            if let n = await number(item), n > 0 { t.disc = n }
         }
         // flac and some others only give their tags through the older audio file interface
         var file: AudioFileID?
@@ -309,7 +333,13 @@ final class Library: ObservableObject {
             return
         }
         guard resp.statusCode == 200, let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            status = resp.statusCode == 401 ? "wrong password" : "the server sent something unexpected"
+            switch resp.statusCode {
+            case 401: status = "wrong password"
+            case 429: status = "too many wrong passwords: wait half a minute and try again"
+            default: status = "the server sent something unexpected"
+            }
+            refused = resp.statusCode == 401 || resp.statusCode == 429
+            online = false
             return
         }
         remote = list.compactMap { it in
@@ -317,11 +347,12 @@ final class Library: ObservableObject {
             let ext = (it["ext"] as? String ?? "mp3").lowercased()
             guard Self.audio.contains(ext) else { return nil }
             return Track(id: "server:" + id, title: it["title"] as? String ?? "", artist: it["artist"] as? String ?? "",
-                         album: it["album"] as? String ?? "", trackNo: it["track_no"] as? Int ?? 0,
+                         album: it["album"] as? String ?? "", trackNo: it["track_no"] as? Int ?? 0, disc: max(it["disc_no"] as? Int ?? 1, 1),
                          duration: (it["duration"] as? NSNumber)?.doubleValue ?? 0, ext: ext, remote: base + "/api/stream/" + id)
         }
         remote = remote.map(applied)
         online = true
+        refused = false
         Store.save("remote.json", remote)
         status = "\(remote.count) songs on the server"
         await loadServerLists()

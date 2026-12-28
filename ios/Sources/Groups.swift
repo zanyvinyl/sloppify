@@ -91,7 +91,7 @@ struct GroupPicker: View {
         let chosen = picked.compactMap { library.track($0) }
         let rest = library.all.filter { !picked.contains($0.id) }
         return (chosen + rest).filter {
-            query.isEmpty || "\($0.title) \($0.artist) \($0.album)".localizedCaseInsensitiveContains(query)
+            $0.matches(query)
         }
     }
 

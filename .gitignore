@@ -1,4 +1,6 @@
 target/
-android/.gradle/
+# made by gradle
+.gradle/
 android/build/
 android/app/build/
+android/local.properties

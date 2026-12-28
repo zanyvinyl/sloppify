@@ -149,6 +149,8 @@ pub struct Settings {
     pub discord_cover: bool,
     pub volume: f32,
     pub volume_exp: f32,
+    /// the sound device to play on (empty: the one the system uses)
+    pub output_device: String,
     pub eq_on: bool,
     /// gain of each equalizer band in dB
     pub eq_bands: [f32; crate::eq::BANDS],
@@ -221,6 +223,7 @@ impl Default for Settings {
             discord_cover: true,
             volume: 0.7,
             volume_exp: 3.0,
+            output_device: String::new(),
             eq_on: false,
             eq_bands: [0.0; crate::eq::BANDS],
             shuffle: false,
@@ -739,6 +742,28 @@ pub struct SongFlags {
 }
 
 impl SongFlags {
+    /// Songs whose file is somewhere else now (old path -> new path) keep their marks.
+    pub fn songs_moved(&mut self, moved: &std::collections::HashMap<String, String>) -> bool {
+        let mut changed = false;
+        for (old, new) in moved {
+            for set in [&mut self.spin, &mut self.private] {
+                if set.remove(old) {
+                    set.insert(new.clone());
+                    changed = true;
+                }
+            }
+            if let Some(v) = self.cover_choice.remove(old) {
+                self.cover_choice.entry(new.clone()).or_insert(v);
+                changed = true;
+            }
+            if let Some(v) = self.group_color.remove(old) {
+                self.group_color.entry(new.clone()).or_insert(v);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Adds the paths to `set`, or removes them all when every one is already in it.
     pub fn toggle(set: &mut BTreeSet<String>, paths: &[String]) {
         if paths.iter().all(|p| set.contains(p)) {

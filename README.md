@@ -1,6 +1,6 @@
 # Sloppify
 
-A local/hosted music player for all three major operating systems, with automatic lyrics, Discord rich presence, a built-in metadata editor, a yt-dlp downloader, and a fully customizable interface (down to the name and icon of the app).
+A local/hosted music player for all three major operating systems (and [your phone](#phones)), with automatic lyrics, Discord rich presence, a built-in metadata editor, a yt-dlp downloader, and a fully customizable interface (down to the name and icon of the app).
 
 > ⚠️ good to point out that Sloppify is (unfortunately) fully vibecoded (with sonnet specifically). I've been testing and fixing bugs on many different machines and operating systems (I use all three), so don't set your hopes too low.
 
@@ -37,9 +37,29 @@ git clone https://github.com/zanyvinyl/sloppify && cd sloppify
 
 This installs the build tools, Rust, ffmpeg and yt-dlp, then builds and installs the app. (Arch users can also run `cargo run --release` after `sudo pacman -S --needed base-devel rust alsa-lib dbus libxkbcommon wayland libglvnd zenity`.)
 
+## Phones
+
+Both apps play the files on the phone and connect to the [song server](#self-hosting) of the desktop app. They also take over its `.zcfg` themes.
+
+- **Android** (10 or newer): `sloppify.apk` from the [releases page](../../releases). Android asks you to allow installing apps from your browser.
+- **iPhone and iPad** (iOS 17 or newer): `sloppify.ipa` from the [releases page](../../releases). It is unsigned, so it has to be installed with Sideloadly or AltStore. See [ios/README.md](ios/README.md).
+
+A release only has the files that were built for it. Every build is also under Actions > android / ios.
+
 ## Supported files
 
 **MP3, FLAC, OGG, WAV, M4A and AAC.** Other files may not show.
+
+## Playlists from Spotify and other players
+
+Press **import** next to "playlists" (or drop the file onto the window). It reads `.m3u` and `.m3u8` files, and the `.csv` files that playlist exporters make:
+
+1. Export the playlist with [Exportify](https://exportify.net) (Spotify) or [TuneMyMusic](https://www.tunemymusic.com) (Spotify, Apple Music, YouTube Music and more) as a `.csv`.
+2. Import that file.
+
+This brings the list, not the music: the songs are looked up in your library by artist and title. The ones you don't have are listed afterwards. Import the same file again once you've added them, and they go into the playlist too.
+
+To get a playlist out, open it and press **export...**. This saves an `.m3u8` that other players can open. The phone apps can do all of this too.
 
 ## Profiles
 
@@ -81,11 +101,13 @@ Go to settings > server, tick **host my songs**, and set a port and password. If
 
 On the other device, go to **settings > server > remote songs**, enter the address and password, and press connect. The songs appear in your library and cache when played, and all album covers are downloaded right away. Right-click a song to download it locally.
 
-Connecting from outside your home network (a friend, or you away from home) needs port forwarding for that port on the host's router, and you connect with the host's public IP. If a device on your own network can't connect, check that both are on the same network and that the host's firewall allows the port.
+To connect from outside your home network (a friend, or you away from home), use a private network like [Tailscale](https://tailscale.com): install it on both devices, then connect to the host's Tailscale address. The connection is encrypted that way, and nothing is open to the internet.
+
+Forwarding the port on the host's router works as well, but then the password and the music travel unencrypted and anyone can try to get in. If a device on your own network can't connect, check that both are on the same network and that the host's firewall allows the port.
 
 ### Note
 
-Anyone who connects can see and download all the hosted music. The connection is plain HTTP and **not encrypted**, so be very careful before opening it to the internet.
+Anyone who connects can see and download all the hosted music. The connection is plain HTTP and **not encrypted**, so don't open it to the internet: use a private network as described above. After five wrong passwords, an address has to wait 30 seconds before each new try.
 
 </details>
 
@@ -100,6 +122,10 @@ Settings and caches live in these folders:
 | Windows | `%APPDATA%\sloppify` | `%LOCALAPPDATA%\sloppify` |
 
 Secrets (like your last.fm session) are stored as plain JSON with restricted permissions.
+
+## Development
+
+`cargo test` runs the tests. They also run on GitHub when the desktop app's code changes, for pull requests, and before every release. `cargo test real_devices -- --ignored` checks switching between the sound devices of your computer (it plays silence).
 
 ## Credits
 

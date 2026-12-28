@@ -5,10 +5,10 @@ use crate::library::Song;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// what a song is called to the outside: the md5 of its path
 type Id = [u8; 16];
@@ -61,6 +61,7 @@ struct Entry<'a> {
     album: &'a str,
     album_artist: &'a str,
     track_no: u32,
+    disc_no: u32,
     year: u32,
     duration: u32,
     ext: &'a str,
@@ -107,8 +108,44 @@ impl Drop for Busy {
     }
 }
 
+/// how many wrong passwords an address may send before it has to wait
+const TRIES: u32 = 5;
+/// how long it then waits after each further one
+const WAIT: Duration = Duration::from_secs(30);
+/// how many addresses are remembered at most
+const REMEMBER: usize = 4096;
+
+/// Wrong passwords by address, so that nobody can go through a list of them.
+#[derive(Default)]
+struct Guard(Mutex<HashMap<IpAddr, (u32, Instant)>>);
+
+impl Guard {
+    /// whether this address has to wait before its password is looked at
+    fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
+        self.0.lock().is_ok_and(|m| m.get(&ip).is_some_and(|(n, last)| *n >= TRIES && now.duration_since(*last) < WAIT))
+    }
+
+    fn wrong(&self, ip: IpAddr, now: Instant) {
+        let Ok(mut m) = self.0.lock() else { return };
+        if m.len() >= REMEMBER && !m.contains_key(&ip) {
+            m.retain(|_, (_, last)| now.duration_since(*last) < WAIT);
+            if m.len() >= REMEMBER {
+                return;
+            }
+        }
+        let e = m.entry(ip).or_insert((0, now));
+        *e = (e.0.saturating_add(1), now);
+    }
+
+    fn right(&self, ip: IpAddr) {
+        if let Ok(mut m) = self.0.lock() {
+            m.remove(&ip);
+        }
+    }
+}
+
 /// `%41` and the like in an address
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -138,22 +175,22 @@ pub fn start(port: u16, password: String, shared: Arc<Mutex<Shared>>) -> Result<
     // spaces around a header are not part of it, so they cannot be part of the password either
     let password = password.trim().to_string();
     let stop = Arc::new(AtomicBool::new(false));
-    let (stop2, active) = (stop.clone(), Arc::new(AtomicUsize::new(0)));
+    let (stop2, active, guard) = (stop.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(Guard::default()));
     let listening = std::thread::spawn(move || loop {
         let got = listener.accept();
         if stop2.load(Ordering::Relaxed) {
             return;
         }
         match got {
-            Ok((s, _)) => {
+            Ok((s, from)) => {
                 if active.load(Ordering::Relaxed) >= 16 {
                     continue;
                 }
                 active.fetch_add(1, Ordering::Relaxed);
-                let (pw, sh, busy) = (password.clone(), shared.clone(), Busy(active.clone()));
+                let (pw, sh, guard, busy) = (password.clone(), shared.clone(), guard.clone(), Busy(active.clone()));
                 let _ = std::thread::Builder::new().spawn(move || {
                     let _busy = busy;
-                    let _ = handle(s, &pw, &sh);
+                    let _ = handle(s, from.ip(), &pw, &sh, &guard);
                 });
             }
             Err(_) => std::thread::sleep(Duration::from_millis(120)),
@@ -183,7 +220,7 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
+fn handle(mut s: TcpStream, from: IpAddr, password: &str, shared: &Arc<Mutex<Shared>>, guard: &Guard) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut rd = BufReader::new(s.try_clone()?);
@@ -211,9 +248,14 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
         .map(|s| s.to_string())
         .or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("key=").map(percent_decode)))
         .unwrap_or_default();
+    if guard.blocked(from, Instant::now()) {
+        return reply(&mut s, "429 Too Many Requests", "text/plain", b"too many wrong passwords, wait a moment");
+    }
     if !same(given.trim(), password) {
+        guard.wrong(from, Instant::now());
         return reply(&mut s, "401 Unauthorized", "text/plain", b"wrong password");
     }
+    guard.right(from);
     if path == "/api/library" {
         // (the songs are shared, so this only holds up the app for a moment)
         let songs = shared.lock().map(|sh| sh.tracks.clone()).unwrap_or_default();
@@ -226,6 +268,7 @@ fn handle(mut s: TcpStream, password: &str, shared: &Arc<Mutex<Shared>>) -> std:
                 album: &t.album,
                 album_artist: &t.album_artist,
                 track_no: t.track_no,
+                disc_no: t.disc_no,
                 year: t.year,
                 duration: t.duration,
                 ext: t.path.rsplit('.').next().unwrap_or("mp3"),
@@ -324,6 +367,30 @@ mod tests {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "abcd"));
+    }
+
+    #[test]
+    fn guessing_passwords_is_slow() {
+        let (g, now) = (Guard::default(), Instant::now());
+        let [a, b] = ["10.0.0.1", "10.0.0.2"].map(|i| i.parse::<IpAddr>().unwrap());
+        for _ in 0..TRIES {
+            assert!(!g.blocked(a, now));
+            g.wrong(a, now);
+        }
+        assert!(g.blocked(a, now) && !g.blocked(b, now), "others are not held up");
+        let later = now + WAIT;
+        assert!(!g.blocked(a, later), "one more try after the wait");
+        g.wrong(a, later);
+        assert!(g.blocked(a, later));
+        g.right(a);
+        assert!(!g.blocked(a, later), "the right password clears it");
+
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let srv = start(0, "secret".into(), shared).unwrap();
+        for _ in 0..TRIES {
+            assert_eq!(get(srv.port, "/api/library?key=nope", &[]).unwrap_err(), 401);
+        }
+        assert_eq!(get(srv.port, "/api/library?key=secret", &[]).unwrap_err(), 429, "also when the next guess is right");
     }
 
     #[test]

@@ -109,7 +109,7 @@ impl App {
         }
         // every typed word has to be in the title, artist or album
         let words: Vec<&str> = q.split_whitespace().collect();
-        let mut hits: Vec<usize> = (0..self.library.len()).filter(|&i| words.iter().all(|w| self.library[i].hay.contains(w))).collect();
+        let mut hits: Vec<usize> = (0..self.library.len()).filter(|&i| crate::library::has_words(&self.library[i].hay, &words)).collect();
         // titles that start with what was typed come first
         hits.sort_by_cached_key(|&i| !self.library[i].title.to_lowercase().starts_with(&q));
         hits.truncate(40);

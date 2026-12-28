@@ -176,6 +176,7 @@ pub fn sync(url: &str, password: &str) -> Result<Vec<RemoteTrack>, String> {
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(401, _) => "wrong password".to_string(),
+            ureq::Error::Status(429, _) => "too many wrong passwords: wait half a minute and try again".to_string(),
             e => format!("cannot reach the server ({e})"),
         })?;
     let v: Value = r.into_json().map_err(|e| e.to_string())?;
@@ -212,11 +213,10 @@ pub fn sync(url: &str, password: &str) -> Result<Vec<RemoteTrack>, String> {
             artist_raw: s("artist"),
             album_artist_raw: s("album_artist"),
             track_no: n("track_no"),
+            disc_no: n("disc_no"),
             year: n("year"),
             duration: n("duration"),
-            mtime: 0,
-            hay: String::new(),
-            sort_key: String::new(),
+            ..Default::default()
         };
         track.finalize();
         out.push(RemoteTrack { track: track.into(), url: format!("{base}/api/stream/{id}") });

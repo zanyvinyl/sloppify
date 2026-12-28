@@ -5,7 +5,12 @@ on:
     tags: ['v*']
 
 jobs:
+  # nothing is released when a test fails
+  test:
+    uses: ./.github/workflows/test.yml
+
   linux:
+    needs: test
     strategy:
       matrix:
         include:
@@ -37,6 +42,7 @@ jobs:
           path: sloppify-${{ matrix.name }}.tar.gz
 
   windows:
+    needs: test
     # built on Windows itself with Microsoft's compiler; nothing extra to install
     runs-on: windows-latest
     steps:

@@ -1,10 +1,10 @@
-use rodio::source::Zero;
 use crate::eq::{Filter, BANDS};
-use rodio::{dynamic_mixer, Decoder, OutputStream, OutputStreamHandle, Source};
+use crate::output::Output;
+use rodio::{Decoder, Source};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Analyzer {
@@ -364,8 +364,7 @@ pub struct Slot {
 }
 
 pub struct Engine {
-    handle: OutputStreamHandle,
-    ctrl: Arc<dynamic_mixer::DynamicMixerController<f32>>,
+    out: Output,
     g: Arc<Global>,
     cur: Option<Slot>,
     next: Option<Slot>,
@@ -378,28 +377,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(volume: f32, exp: f32) -> Option<Self> {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || match OutputStream::try_default() {
-            Ok((stream, handle)) => {
-                let _ = tx.send(Some(handle));
-                let _keep = stream;
-                loop {
-                    std::thread::park();
-                }
-            }
-            Err(_) => {
-                let _ = tx.send(None);
-            }
-        });
-        let handle = rx.recv().ok()??;
-        let rate = rodio::cpal::traits::HostTrait::default_output_device(&rodio::cpal::default_host())
-            .and_then(|d| rodio::cpal::traits::DeviceTrait::default_output_config(&d).ok())
-            .map(|c| c.sample_rate().0)
-            .unwrap_or(44100);
-        let (ctrl, mixer) = dynamic_mixer::mixer::<f32>(2, rate);
-        ctrl.add(Zero::<f32>::new(2, rate));
-        handle.play_raw(mixer).ok()?;
+    /// `device`: the name of a sound device, or "" for the one the system uses
+    pub fn new(volume: f32, exp: f32, device: &str) -> Self {
         let g = Arc::new(Global {
             ring: (0..RING).map(|_| AtomicU32::new(0)).collect(),
             ring_pos: AtomicU64::new(0),
@@ -412,9 +391,8 @@ impl Engine {
             trim: AtomicBool::new(false),
             eq: std::array::from_fn(|_| AtomicU32::new(0)),
         });
-        Some(Self {
-            handle,
-            ctrl,
+        Self {
+            out: Output::new(device),
             g,
             cur: None,
             next: None,
@@ -423,7 +401,7 @@ impl Engine {
             exp,
             fade_ms: 200,
             pause_fade_ms: 70,
-        })
+        }
     }
 
     fn make_voice(&self, path: &str, wait_for: Option<Arc<Shared>>, go: bool) -> Result<Slot, String> {
@@ -440,7 +418,7 @@ impl Engine {
             head = first;
             sh.frames.store(skipped, Relaxed);
         }
-        self.ctrl.add(Voice {
+        self.out.mixer.add(Voice {
             path: path.to_string(),
             seeking: false,
             seek_gen: 0,
@@ -647,9 +625,13 @@ impl Engine {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn handle(&self) -> &OutputStreamHandle {
-        &self.handle
+    pub fn set_device(&self, name: &str) {
+        self.out.choose(name);
+    }
+
+    /// whether there is a sound device at all
+    pub fn has_device(&self) -> bool {
+        self.out.is_on()
     }
 }
 

@@ -36,6 +36,8 @@ pub use tools::ToolsState;
 
 pub use icons::{set_icon_pack, ICON_NAMES, ICON_PACKS};
 
+const IMPORT_TIP: &str = ".m3u and .m3u8 files, or a .csv of a spotify playlist (made with exportify or tunemymusic)";
+
 pub fn thumb(
     ui: &mut egui::Ui,
     art: &crate::gfx::ArtCache,
@@ -141,6 +143,7 @@ impl App {
         self.draw_confirm_delete(ctx);
         self.draw_resume(ctx);
         self.draw_song_windows(ctx);
+        self.draw_imported(ctx);
         self.draw_toast(ctx);
         if self.edit_mode {
             self.draw_edit(ctx);
@@ -410,6 +413,39 @@ impl App {
             self.confirm_delete = None;
         } else if no {
             self.confirm_delete = None;
+        }
+    }
+
+    /// what an imported playlist has that the library does not
+    fn draw_imported(&mut self, ctx: &egui::Context) {
+        let Some(w) = &self.imported else { return };
+        let (mut open, mut close) = (true, false);
+        egui::Window::new("playlist imported")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&w.text);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("not found:").weak());
+                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show_rows(ui, 18.0, w.missing.len(), |ui, rows| {
+                    for m in &w.missing[rows] {
+                        ui.add(egui::Label::new(m).truncate());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("add those songs to your library, then import the file again to fill the gaps.").weak().small());
+                ui.horizontal(|ui| {
+                    if ui.button("copy the list").clicked() {
+                        ui.output_mut(|o| o.copied_text = w.missing.join("\n"));
+                    }
+                    close = ui.button("close").clicked();
+                });
+            });
+        if !open || close {
+            self.imported = None;
         }
     }
 

@@ -42,6 +42,24 @@ final class Player: ObservableObject {
     private var lockLyrics: Bool { UserDefaults.standard.object(forKey: "lockLyrics") as? Bool ?? true }
     private var subtitle: String { lockLyrics && !shownLyric.isEmpty ? shownLyric : current?.artist ?? "" }
 
+    /// when the music stops by itself
+    @Published var sleepAt: Date?
+    @Published var sleepAfterSong = false
+    private var sleepTask: Task<Void, Never>?
+
+    /// what is kept for the next launch, in ids
+    private struct Session: Codable, Equatable {
+        var current = ""
+        var queue: [String] = []
+        var source: [String] = []
+        var shuffle = false
+        var repeatMode = 0
+    }
+    private var saved = Session()
+    private var savedAt = Date.distantPast
+    /// the song from last time is shown, but its file is not open yet
+    private var waiting = false
+
     private let av: Deck
     private var source: [Track] = []
     private var started = Date()
@@ -66,7 +84,11 @@ final class Player: ObservableObject {
         av.onTick = { [weak self] t in self?.tick(t) }
         av.onEnd = { [weak self] in
             guard let self else { return }
-            if self.repeatMode == 2 {
+            if self.sleepAfterSong {
+                self.cancelSleep()
+                self.setPlaying(false)
+                self.seek(0)
+            } else if self.repeatMode == 2 {
                 self.started = Date()
                 self.listened = 0
                 self.scrobbled = false
@@ -87,7 +109,7 @@ final class Player: ObservableObject {
             MainActor.assumeIsolated {
                 if raw == AVAudioSession.InterruptionType.began.rawValue {
                     self?.setPlaying(false)
-                } else if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                } else if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume), self?.waiting == false {
                     self?.setPlaying(true)
                 }
             }
@@ -103,8 +125,72 @@ final class Player: ObservableObject {
         RemoteButtons.handler = { [weak self] b in
             if b == 0 { self?.previous() } else if b == 1 { self?.toggle() } else { self?.next() }
         }
+        restore()
         // an activity left over from last time
         Task { for a in Activity<PlayingAttributes>.activities { await a.end(nil, dismissalPolicy: .immediate) } }
+    }
+
+    // MARK: the last session
+
+    /// shows the song and the queue from last time, without playing or downloading anything yet
+    private func restore() {
+        let s = Store.load("session.json", Session())
+        guard let t = library.track(s.current) else { return }
+        saved = s
+        waiting = true
+        current = t
+        duration = t.duration
+        time = UserDefaults.standard.double(forKey: "sessionTime")
+        shuffle = s.shuffle
+        repeatMode = s.repeatMode
+        queue = s.queue.compactMap { library.track($0) }
+        source = s.source.compactMap { library.track($0) }
+        let gen = generation
+        Task {
+            let c = await library.cover(t)
+            guard gen == generation else { return }
+            cover = c
+            coverColor = c?.vivid.map(Color.init(uiColor:))
+        }
+    }
+
+    func remember() {
+        guard let current else { return }
+        savedAt = Date()
+        UserDefaults.standard.set(time, forKey: "sessionTime")
+        let s = Session(current: current.id, queue: queue.map(\.id), source: source.map(\.id), shuffle: shuffle, repeatMode: repeatMode)
+        if s != saved {
+            saved = s
+            Store.save("session.json", s)
+        }
+    }
+
+    // MARK: sleep timer
+
+    func sleep(minutes: Int) {
+        cancelSleep()
+        let at = Date().addingTimeInterval(Double(minutes) * 60)
+        sleepAt = at
+        sleepTask = Task { [weak self] in
+            while Date() < at {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+            self?.setPlaying(false)
+            self?.sleepAt = nil
+        }
+    }
+
+    func sleepAfterThisSong() {
+        cancelSleep()
+        sleepAfterSong = true
+    }
+
+    func cancelSleep() {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepAt = nil
+        sleepAfterSong = false
     }
 
     // MARK: queue
@@ -165,7 +251,11 @@ final class Player: ObservableObject {
     func toggle() { setPlaying(!playing) }
 
     func setPlaying(_ on: Bool) {
-        guard current != nil else { return }
+        guard let song = current else { return }
+        if on && waiting {
+            start(song, at: time)
+            return
+        }
         playing = on
         if on {
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -173,6 +263,7 @@ final class Player: ObservableObject {
         } else {
             av.pause()
         }
+        remember()
         publish()
         island()
     }
@@ -192,6 +283,7 @@ final class Player: ObservableObject {
     /// clears everything that belonged to the last song
     private func reset(_ t: Track) {
         generation += 1
+        waiting = false
         preparing = nil
         lined = nil
         current = t
@@ -210,9 +302,11 @@ final class Player: ObservableObject {
         error = ""
     }
 
-    private func start(_ t: Track) {
+    private func start(_ t: Track, at from: Double = 0) {
         av.stop()
         reset(t)
+        time = from
+        remember()
         let gen = generation
         publish()
         // keeps the app alive while a server song downloads in the background
@@ -247,6 +341,8 @@ final class Player: ObservableObject {
             }
             loading = false
             duration = av.duration
+            // (the slider may have been moved while the file was loading)
+            if time > 0 { av.seek(time) }
             if playing {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 av.play()
@@ -289,6 +385,7 @@ final class Player: ObservableObject {
 
     /// the song that follows the current one, if the join should be seamless
     private func following(_ c: Track) -> Track? {
+        if sleepAfterSong { return nil }
         if repeatMode == 0 && queue.isEmpty { return nil }
         if repeatMode != 2 && queue.isEmpty {
             let blocks = library.units(source)
@@ -340,6 +437,7 @@ final class Player: ObservableObject {
             if step > 0 && step < 1 { listened += step }
         }
         time = t
+        if Date().timeIntervalSince(savedAt) > 5 { remember() }
         lineUp()
         if !scrobbled, duration >= 30, listened >= min(duration * 0.5, 240), let c = current {
             scrobbled = true

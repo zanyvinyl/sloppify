@@ -5,6 +5,7 @@ use crate::engine::Engine;
 use crate::gfx::{self, Anim, Fx};
 use crate::lastfm::{self, Creds, Match, MatchEntry, Recent, ScrobbleEntry, Top, UserInfo};
 use crate::library::{self, Song, Track};
+use crate::listfile;
 use crate::lyrics::{self, Lyrics};
 use crate::playlists::{Playlist, Playlists};
 use crate::queue::Queue;
@@ -19,6 +20,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod playback;
+mod playlists;
+mod profiles;
+mod remote;
+mod session;
+pub use playlists::Imported;
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -166,7 +174,8 @@ pub struct AlbumInfo {
 
 pub struct ArtistInfo {
     pub name: String,
-    pub count: usize,
+    /// where the songs are in the library (a song by several artists is with each of them)
+    pub songs: Vec<usize>,
 }
 
 pub struct MatchWin {
@@ -250,6 +259,8 @@ pub enum Act {
     RenamePlaylist(usize),
     DeletePlaylist(usize),
     PlaylistImage(usize),
+    /// None: the liked songs
+    ExportPlaylist(Option<usize>),
     ClearPlaylistImage(usize),
     Goto(View),
     Select { vi: usize, ctrl: bool, shift: bool },
@@ -315,6 +326,8 @@ pub struct App {
 
     pub queue: Queue,
     pub player: Option<Engine>,
+    /// the sound devices, once the list was opened
+    pub devices: Vec<String>,
     pub paused: bool,
     pub last_tick: Instant,
     pub played: f32,
@@ -325,6 +338,8 @@ pub struct App {
     pub plays: HashMap<String, config::PlayStat>,
     pub song_info: Option<crate::ui::SongInfo>,
     pub share: Option<crate::ui::Share>,
+    /// the window after importing a playlist
+    pub imported: Option<Imported>,
     /// waveforms of recently played songs (empty while one is being worked out)
     pub waves: HashMap<String, Arc<Vec<f32>>>,
     pub started_unix: i64,
@@ -609,7 +624,7 @@ impl App {
             !star
         });
 
-        let player = Engine::new(settings.volume, settings.volume_exp);
+        let player = Some(Engine::new(settings.volume, settings.volume_exp, &settings.output_device));
         let mut queue = Queue::default();
         queue.shuffle = settings.shuffle;
         queue.repeat = settings.repeat;
@@ -665,6 +680,7 @@ impl App {
             sel_anchor: None,
             queue,
             player,
+            devices: vec![],
             paused: true,
             last_tick: Instant::now(),
             played: 0.0,
@@ -673,6 +689,7 @@ impl App {
             plays: config::load("plays.json"),
             song_info: None,
             share: None,
+            imported: None,
             waves: HashMap::new(),
             started_unix: 0,
             seeking: None,
@@ -1019,7 +1036,6 @@ impl App {
         self.selected = marked.iter().filter_map(|p| self.by_path.get(p).copied()).collect();
         self.sel_anchor = None;
         let mut albums: HashMap<String, AlbumInfo> = HashMap::new();
-        let mut artists: HashMap<&str, usize> = HashMap::new();
         for (i, t) in self.library.iter().enumerate() {
             let key = t.album_key();
             match albums.get_mut(&key) {
@@ -1030,9 +1046,14 @@ impl App {
                     albums.insert(key.clone(), AlbumInfo { key, name, artist, songs: vec![i] });
                 }
             }
-            *artists.entry(&t.artist).or_insert(0) += 1;
         }
-        let mut artists: Vec<ArtistInfo> = artists.into_iter().map(|(name, count)| ArtistInfo { name: name.to_string(), count }).collect();
+        let mut artists: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, names) in library::artists_of(&self.library, self.settings.split_artists, &self.settings.artist_keep).into_iter().enumerate() {
+            for name in names {
+                artists.entry(name).or_default().push(i);
+            }
+        }
+        let mut artists: Vec<ArtistInfo> = artists.into_iter().map(|(name, songs)| ArtistInfo { name, songs }).collect();
         // (the exact spelling decides between names that only differ in case, so the order is always the same)
         artists.sort_by_cached_key(|a| (a.name.to_lowercase(), a.name.clone()));
         self.artists = artists;
@@ -1063,366 +1084,11 @@ impl App {
         }
     }
 
-    /// hands the songs to the song server (nothing while it is off)
-    fn share_library(&self) {
-        if let Ok(mut sh) = self.server_shared.lock() {
-            let songs = if self.server.is_some() { &self.library[..] } else { &[] };
-            sh.set(songs, &crate::remote::cache_dir().to_string_lossy());
-        }
-        self.share_lists();
-    }
-
-    /// puts the songs of the remote server into the library (replacing the ones that were there)
-    pub fn merge_remote(&mut self) {
-        let prefix = crate::remote::cache_dir().to_string_lossy().to_string();
-        self.library.retain(|t| !t.path.starts_with(&prefix));
-        let (en, keep) = (self.settings.split_artists, self.settings.artist_keep.clone());
-        // a song you already have as a file is not listed a second time
-        let have: HashSet<(String, String)> = self.library.iter().map(|t| (t.title.to_lowercase(), t.first_artist().to_lowercase())).collect();
-        for r in self.remote.iter_mut() {
-            library::fix_all(std::slice::from_mut(&mut r.track), en, &keep);
-        }
-        let list: Vec<Song> = self
-            .remote
-            .iter()
-            .map(|r| r.track.clone())
-            .filter(|t| !have.contains(&(t.title.to_lowercase(), t.first_artist().to_lowercase())))
-            .collect();
-        self.library.extend(list);
-        self.library.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
-        crate::remote::set_sources(&self.remote, &self.settings.remote_password);
-        self.retry_missing_art();
-    }
-
     /// pictures that could not be loaded are asked for again (after a scan, a tag change or connecting)
     pub fn retry_missing_art(&mut self) {
         let art = &self.art;
         self.art_pending.retain(|k| art.contains_key(k));
         self.art_tries.clear();
-    }
-
-    /// starts or stops the song server to match the settings
-    pub fn apply_server(&mut self) {
-        self.server = None;
-        self.server_ip_shown = false;
-        if !self.settings.server_enabled {
-            self.share_library();
-            return;
-        }
-        self.server_ip = crate::server::local_ip();
-        match crate::server::start(self.settings.server_port, self.settings.server_password.clone(), self.server_shared.clone()) {
-            Ok(s) => self.server = Some(s),
-            Err(e) => {
-                self.settings.server_enabled = false;
-                self.settings_dirty = true;
-                self.say(e);
-            }
-        }
-        self.share_library();
-    }
-
-    /// hands the playlists to the song server, or takes them away when sharing is off
-    pub fn share_lists(&self) {
-        let lists = if self.settings.share_playlists && self.server.is_some() { self.playlists.shared() } else { Vec::new() };
-        if let Ok(mut sh) = self.server_shared.lock() {
-            sh.lists = lists;
-        }
-    }
-
-    /// copies a shared playlist here: the songs, their covers and lyrics, and the playlist itself
-    pub fn download_playlist(&mut self, n: usize) {
-        let Some(list) = self.remote_lists.get(n).cloned() else { return };
-        let Some(music) = self.settings.music_dirs.first().cloned() else {
-            self.say("add a music folder in settings first");
-            return;
-        };
-        let remote_dir = crate::remote::cache_dir().to_string_lossy().to_string();
-        // songs that are already here as files are not downloaded again
-        let have: HashMap<(String, String), String> = self
-            .library
-            .iter()
-            .filter(|t| !t.path.starts_with(&remote_dir))
-            .map(|t| ((t.title.to_lowercase(), t.first_artist().to_lowercase()), t.path.clone()))
-            .collect();
-        let items: Vec<(String, Song, String)> = list
-            .songs
-            .iter()
-            .filter_map(|id| {
-                let tail = format!("/api/stream/{id}");
-                self.remote.iter().find(|r| r.url.ends_with(&tail)).map(|r| (id.clone(), r.track.clone(), r.url.clone()))
-            })
-            .collect();
-        let (url, pw) = (self.settings.remote_url.clone(), self.settings.remote_password.clone());
-        self.say(format!("downloading {} ({} songs)...", list.name, items.len()));
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let clean = |s: &str| s.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).take(90).collect::<String>();
-            let mut folder = clean(&list.name);
-            if folder.trim_matches(['.', ' ']).is_empty() {
-                folder = "playlist".into();
-            }
-            let dir = std::path::Path::new(&music).join("server playlists").join(folder);
-            let _ = std::fs::create_dir_all(&dir);
-            let mut paths: Vec<String> = Vec::new();
-            let mut failed = 0;
-            for (id, t, song_url) in items {
-                let path = match have.get(&(t.title.to_lowercase(), t.first_artist().to_lowercase())) {
-                    Some(p) => p.clone(),
-                    None => {
-                        let ext = std::path::Path::new(&t.path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mp3".into());
-                        let target = dir.join(format!("{} - {}.{ext}", clean(&t.first_artist()), clean(&t.title))).to_string_lossy().to_string();
-                        if !std::path::Path::new(&target).exists() {
-                            if crate::remote::download(&song_url, &pw, &target).is_err() {
-                                failed += 1;
-                                continue;
-                            }
-                            // a cover that was only a picture next to the file on the other computer is put inside it
-                            if library::load_cover(&target, 8).is_none() {
-                                if let Some(b) = crate::remote::cover(&t.path) {
-                                    let _ = library::write_tags(&target, &library::TagEdit { cover: Some(b), ..Default::default() });
-                                }
-                            }
-                        }
-                        target
-                    }
-                };
-                // lyrics the person already has for this song are left alone
-                if crate::lyrics::local(&path).is_none() {
-                    if let Some((ext, text)) = crate::remote::lyrics(&url, &pw, &id) {
-                        let _ = std::fs::write(std::path::Path::new(&path).with_extension(ext), text);
-                    }
-                }
-                paths.push(path);
-            }
-            let mut image = String::new();
-            if list.has_image {
-                if let Some(b) = crate::remote::playlist_image(&url, &pw, list.index) {
-                    // the name tells later whether the picture moves
-                    let file = dir.join(if b.starts_with(b"GIF8") { ".playlist-picture.gif" } else { ".playlist-picture" });
-                    if std::fs::write(&file, b).is_ok() {
-                        image = file.to_string_lossy().to_string();
-                    }
-                }
-            }
-            run(&tx, &ctx, move |a| {
-                let count = paths.len();
-                match a.playlists.lists.iter().position(|l| l.name == list.name) {
-                    Some(i) => {
-                        let l = &mut a.playlists.lists[i];
-                        // downloading again adds what is new and keeps what was added here
-                        for p in paths {
-                            if !l.tracks.contains(&p) {
-                                l.tracks.push(p);
-                            }
-                        }
-                        if l.image.is_empty() {
-                            l.image = image;
-                        }
-                    }
-                    None => a.playlists.lists.push(Playlist { name: list.name.clone(), tracks: paths, image }),
-                }
-                a.playlists_dirty = true;
-                if failed > 0 {
-                    a.say(format!("got {count} songs of {}, {failed} could not be downloaded", list.name));
-                } else {
-                    a.say(format!("got {} ({count} songs)", list.name));
-                }
-                a.rescan();
-            });
-        });
-    }
-
-    /// reads the song list of the other computer
-    pub fn sync_remote(&mut self) {
-        let (url, pw) = (self.settings.remote_url.clone(), self.settings.remote_password.clone());
-        if url.trim().is_empty() {
-            self.say("enter the address of the server first");
-            return;
-        }
-        self.say("connecting...");
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let r = crate::remote::sync(&url, &pw);
-            let lists = if r.is_ok() { crate::remote::playlists(&url, &pw) } else { Vec::new() };
-            run(&tx, &ctx, move |a| match r {
-                Ok(list) => {
-                    if crate::remote::NO_COVERS.load(std::sync::atomic::Ordering::Relaxed) {
-                        a.say("the server is running an older sloppify that cannot send album covers: update it and restart it");
-                    } else {
-                        a.say(format!("added {} songs from the server", list.len()));
-                    }
-                    a.remote = list;
-                    a.remote_lists = lists;
-                    config::save_compact("remote.json", &a.remote);
-                    a.merge_remote();
-                    a.rebuild_index();
-                    config::save_compact("library.json", &a.library);
-                    a.fetch_remote_covers();
-                }
-                Err(e) => a.say(e),
-            });
-        });
-    }
-
-    /// Downloads the album covers of the connected server, so they are there before they are scrolled to.
-    fn fetch_remote_covers(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        crate::remote::stop_covers();
-        if crate::remote::NO_COVERS.load(Relaxed) {
-            return;
-        }
-        let mut albums: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        for r in &self.remote {
-            let songs = albums.entry(r.track.art_key()).or_default();
-            if songs.len() < 3 {
-                songs.push(r.track.path.clone());
-            }
-        }
-        let albums: Vec<Vec<String>> = albums.into_values().collect();
-        if albums.is_empty() {
-            return;
-        }
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let new = crate::remote::all_covers(&crate::remote::cache_dir(), &albums, || ctx.request_repaint());
-            run(&tx, &ctx, move |a| {
-                // the lists may have given up on some of them while the server was busy
-                a.retry_missing_art();
-                match new {
-                    Some(n) if n > 0 => a.say(format!("downloaded {}", crate::ui::count(n, "album cover"))),
-                    _ => {}
-                }
-            });
-        });
-    }
-
-    pub fn clear_remote(&mut self) {
-        crate::remote::stop_covers();
-        self.remote.clear();
-        self.remote_lists.clear();
-        config::save_compact("remote.json", &self.remote);
-        self.merge_remote();
-        self.rebuild_index();
-        config::save_compact("library.json", &self.library);
-    }
-
-    /// a song that lives on the server is downloaded first, then played
-    fn fetch_remote(&mut self, track: &Song) -> bool {
-        if std::path::Path::new(&track.path).exists() {
-            return false;
-        }
-        if !self.remote.iter().any(|r| r.track.path == track.path) {
-            return false;
-        }
-        self.say(format!("downloading {}...", track.title));
-        self.spawn_download(track);
-        true
-    }
-
-    /// downloads a server song in the background (once). When it is done and it is the current song, it starts.
-    fn spawn_download(&mut self, track: &Song) {
-        let Some(url) = self.remote.iter().find(|r| r.track.path == track.path).map(|r| r.url.clone()) else { return };
-        if !self.remote_dl.insert(track.path.clone()) {
-            return;
-        }
-        let (tx, ctx, t, pw) = (self.tx.clone(), self.ctx.clone(), track.clone(), self.settings.remote_password.clone());
-        std::thread::spawn(move || {
-            let r = crate::remote::download(&url, &pw, &t.path);
-            run(&tx, &ctx, move |a| {
-                a.remote_dl.remove(&t.path);
-                match r {
-                    Ok(()) => {
-                        // only start it if it is still the song the person wants
-                        if a.queue.current.as_ref().map(|c| c.path == t.path).unwrap_or(false) {
-                            a.start_track(t);
-                        }
-                    }
-                    Err(e) => {
-                        // a background fetch of an upcoming song fails quietly; the current song is skipped
-                        if a.queue.current.as_ref().map(|c| c.path == t.path).unwrap_or(false) {
-                            a.say(format!("{} isn't available ({e})", t.title));
-                            if a.skip_chain < 3 {
-                                a.skip_chain += 1;
-                                a.next_track(true);
-                            } else {
-                                a.skip_chain = 0;
-                                if let Some(p) = a.player.as_mut() {
-                                    p.stop();
-                                }
-                                a.paused = true;
-                            }
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    /// the next song of the queue is fetched from the server while the current one plays
-    fn prefetch_next(&mut self) {
-        if let Some(t) = self.queue.peek_next() {
-            if !std::path::Path::new(&t.path).exists() {
-                self.spawn_download(&t);
-            }
-        }
-    }
-
-    /// copies songs from the server into the first music folder, so they are ordinary local songs
-    pub fn save_remote(&mut self, idx: &[usize]) {
-        let Some(dest) = self.settings.music_dirs.first().cloned() else {
-            self.say("add a music folder in settings first");
-            return;
-        };
-        let items: Vec<(Song, String)> = idx
-            .iter()
-            .filter_map(|&i| self.library.get(i))
-            .filter_map(|t| self.remote.iter().find(|r| r.track.path == t.path).map(|r| (t.clone(), r.url.clone())))
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        self.say(format!("downloading {} song(s)...", items.len()));
-        let (tx, ctx, pw) = (self.tx.clone(), self.ctx.clone(), self.settings.remote_password.clone());
-        std::thread::spawn(move || {
-            let mut saved: Vec<String> = Vec::new();
-            let mut err = String::new();
-            for (t, url) in items {
-                if !std::path::Path::new(&t.path).exists() {
-                    if let Err(e) = crate::remote::download(&url, &pw, &t.path) {
-                        err = e;
-                        continue;
-                    }
-                }
-                let clean = |s: &str| s.chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect::<String>();
-                let ext = std::path::Path::new(&t.path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mp3".into());
-                let base = format!("{} - {}", clean(&t.first_artist()), clean(&t.title));
-                let mut target = std::path::Path::new(&dest).join(format!("{base}.{ext}"));
-                let mut n = 2;
-                while target.exists() {
-                    target = std::path::Path::new(&dest).join(format!("{base} ({n}).{ext}"));
-                    n += 1;
-                }
-                match std::fs::copy(&t.path, &target) {
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(&t.path);
-                        saved.push(t.path.clone());
-                    }
-                    Err(e) => err = format!("could not save {}: {e}", t.title),
-                }
-            }
-            run(&tx, &ctx, move |a| {
-                if !saved.is_empty() {
-                    a.remote.retain(|r| !saved.contains(&r.track.path));
-                    config::save_compact("remote.json", &a.remote);
-                    a.say(format!("saved {} song(s) to your music folder", saved.len()));
-                    a.merge_remote();
-                    a.rebuild_index();
-                    a.rescan();
-                } else if !err.is_empty() {
-                    a.say(err);
-                }
-            });
-        });
     }
 
     pub fn rescan(&mut self) {
@@ -1489,12 +1155,13 @@ impl App {
                 .map(|l| l.tracks.iter().filter_map(|p| self.by_path.get(p).copied()).collect())
                 .unwrap_or_default(),
             View::Album(key) => self.album_songs(key).to_vec(),
-            View::Artist(name) => (0..lib.len()).filter(|&i| lib[i].artist == *name).collect(),
+            View::Artist(name) => self.artists.iter().find(|a| a.name == *name).map(|a| a.songs.clone()).unwrap_or_default(),
             _ => vec![],
         };
         let q = self.search.trim().to_lowercase();
         if !q.is_empty() {
-            v.retain(|&i| lib[i].hay.contains(&q));
+            let words: Vec<&str> = q.split_whitespace().collect();
+            v.retain(|&i| library::has_words(&lib[i].hay, &words));
         }
         let keep = matches!(self.view, View::Playlist(_) | View::Liked) && self.sort == Sort::Default;
         if !keep {
@@ -1503,7 +1170,7 @@ impl App {
                 Sort::Title => v.sort_by_cached_key(|&i| lib[i].title.to_lowercase()),
                 Sort::Artist => v.sort_by_cached_key(|&i| (lib[i].artist.to_lowercase(), lib[i].sort_key.clone())),
                 Sort::Album => {
-                    v.sort_by_cached_key(|&i| (lib[i].album.to_lowercase(), lib[i].track_no, lib[i].title.to_lowercase()))
+                    v.sort_by_cached_key(|&i| (lib[i].album.to_lowercase(), lib[i].disc(), lib[i].track_no, lib[i].title.to_lowercase()))
                 }
                 Sort::Duration => v.sort_by_key(|&i| lib[i].duration),
                 Sort::Recent => v.sort_by_key(|&i| std::cmp::Reverse(lib[i].mtime)),
@@ -1572,433 +1239,6 @@ impl App {
         let t = self.ctx.input(|i| i.time);
         let a = self.anim(&path, 128, 0.0)?;
         Some((a.at(t).id(), a.size, a.animated()))
-    }
-
-    pub fn play_indices(&mut self, idx: &[usize], start: usize) {
-        let tracks: Vec<Song> = idx.iter().filter_map(|&i| self.library.get(i).cloned()).collect();
-        if let Some(t) = self.queue.play_context(tracks, start) {
-            self.start_track(t);
-        }
-    }
-
-    pub fn start_track(&mut self, track: Song) {
-        if self.fetch_remote(&track) {
-            // silence the previous song: otherwise its end would skip the song being downloaded
-            if let Some(p) = self.player.as_mut() {
-                p.stop();
-            }
-            return;
-        }
-        let fade = self.settings.fade_ms;
-        let Some(p) = self.player.as_mut() else {
-            self.say("no audio output device found");
-            return;
-        };
-        p.fade_ms = fade;
-        if self.restoring {
-            p.pause();
-        }
-        if let Err(e) = p.play_now(&track.path) {
-            p.stop();
-            self.say(format!("cannot play {}: {e}", track.title));
-            if self.skip_chain < 3 {
-                self.skip_chain += 1;
-                self.next_track(true);
-            } else {
-                self.skip_chain = 0;
-                self.paused = true;
-            }
-            return;
-        }
-        if !self.restoring {
-            p.resume();
-        }
-        self.paused = self.restoring;
-        self.skip_chain = 0;
-        self.begin_track(track);
-        self.prefetch_next();
-    }
-
-    fn begin_track(&mut self, track: Song) {
-        self.played = 0.0;
-        self.scrobbled = false;
-        self.counted = false;
-        self.started_unix = now_unix();
-        self.last_tick = Instant::now();
-        self.cover = None;
-        self.cover_image = None;
-        self.cover_gen += 1;
-        self.fs_rt.cover_bg = None;
-        self.cover_color = None;
-        self.cover_file = None;
-        self.theme_dirty = true;
-        self.lyrics = None;
-        self.lyrics_loading = true;
-        self.last_lyric = None;
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} - {}", track.artist, track.title)));
-
-        let creds = self.creds();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let t = track.clone();
-        let existing = self.matches.get(&t.path).cloned();
-        // only a real address counts: "none" (perhaps just a failed connection) is asked again
-        let existing_url = self.cover_urls.get(&t.path).filter(|u| u.starts_with("http")).cloned();
-        let auto = self.settings.auto_match;
-        // private songs are never sent to last.fm
-        let now_playing = !self.restoring && self.settings.scrobble && self.scrobbling() && !self.flags.private.contains(&track.path);
-        self.announce_later = self.restoring;
-        let online = self.settings.fetch_lyrics_online;
-        let siblings: Vec<String> = if track.album.is_empty() {
-            Vec::new()
-        } else {
-            self.album_songs(&track.album_key()).iter().map(|&i| &self.library[i].path).filter(|p| **p != track.path).take(6).cloned().collect()
-        };
-        std::thread::spawn(move || {
-            let local = library::load_cover(&t.path, 640).or_else(|| siblings.iter().find_map(|p| library::load_cover(p, 640)));
-            let has_local = local.is_some();
-            if let Some((size, rgba)) = local {
-                deliver_cover(&tx, &ctx, &t.path, size, rgba, false);
-            }
-            let entry = match existing {
-                Some(e) => Some(e),
-                None if auto => {
-                    let r = lastfm::auto_match(&creds.key, &t.path, &t.artist, &t.title, &t.album);
-                    let _ = tx.send(Msg::Matched(t.path.clone(), r.clone()));
-                    r
-                }
-                None => None,
-            };
-            let mut url = existing_url;
-            if url.is_none() {
-                if let Some(e) = &entry {
-                    if e.cover_url.starts_with("http") {
-                        url = Some(e.cover_url.clone());
-                    }
-                }
-            }
-            if url.is_none() {
-                let (a, ti, al) = match &entry {
-                    Some(e) => (e.artist.clone(), e.title.clone(), e.album.clone()),
-                    None => (t.first_artist(), lastfm::clean(&t.title, true), t.album.clone()),
-                };
-                url = Some(lastfm::find_cover(&creds.key, &a, &ti, &al).unwrap_or_else(|| "none".into()));
-            }
-            if let Some(u) = &url {
-                let _ = tx.send(Msg::CoverUrl(t.path.clone(), u.clone()));
-                ctx.request_repaint();
-                if !has_local && u.starts_with("http") {
-                    if let Some((size, rgba)) = lastfm::download(u).and_then(|b| library::decode_square(&b, 640)) {
-                        deliver_cover(&tx, &ctx, &t.path, size, rgba, true);
-                    }
-                }
-            }
-            let (a, ti, al) = match &entry {
-                Some(e) => (e.artist.clone(), e.title.clone(), e.album.clone()),
-                None => (t.first_artist(), lastfm::clean(&t.title, false), t.album.clone()),
-            };
-            if now_playing {
-                let _ = lastfm::now_playing(&creds, &a, &ti, &al, t.duration);
-            }
-            let ly = lyrics::get(&t.path, &a, &ti, &al, t.duration, online, library::embedded_lyrics(&t.path));
-            let _ = tx.send(Msg::Lyrics(t.path.clone(), ly));
-            ctx.request_repaint();
-        });
-
-        self.sync_media();
-        self.sync_discord();
-        self.flush_pending();
-    }
-
-    pub fn refetch_lyrics(&mut self) {
-        if let Some(t) = self.queue.current.as_ref() {
-            lyrics::forget(&t.path);
-        }
-        self.reload_lyrics();
-    }
-
-    pub fn reload_lyrics(&mut self) {
-        let Some(t) = self.queue.current.clone() else { return };
-        self.lyrics = None;
-        self.lyrics_loading = true;
-        let (a, ti, al) = self.meta(&t);
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let online = self.settings.fetch_lyrics_online;
-        std::thread::spawn(move || {
-            let ly = lyrics::get(&t.path, &a, &ti, &al, t.duration, online, library::embedded_lyrics(&t.path));
-            let _ = tx.send(Msg::Lyrics(t.path.clone(), ly));
-            ctx.request_repaint();
-        });
-    }
-
-    pub fn import_lyrics(&mut self) {
-        let Some(t) = self.queue.current.clone() else { return };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || match dialog::pick(dialog::Kind::Lyrics) {
-            Ok(Some(f)) => {
-                let r = lyrics::import_file(&t.path, &f);
-                run(&tx, &ctx, move |a| match r {
-                    Ok(()) => a.reload_lyrics(),
-                    Err(e) => a.say(format!("could not import lyrics: {e}")),
-                });
-            }
-            Ok(None) => {}
-            Err(e) => run(&tx, &ctx, move |a| a.say(e)),
-        });
-    }
-
-    pub fn toggle_pause(&mut self) {
-        let has = self.player.as_ref().map(|p| p.has_track()).unwrap_or(false);
-        if !has {
-            if let Some(t) = self.queue.current.clone().or_else(|| self.queue.next(true)) {
-                self.start_track(t);
-            }
-            return;
-        }
-        let was_paused = self.paused;
-        if was_paused && std::mem::take(&mut self.announce_later) {
-            // a song from the last session: the listen starts now
-            self.started_unix = now_unix();
-            self.announce();
-        }
-        let fade = self.settings.fade_ms;
-        if let Some(p) = self.player.as_mut() {
-            p.fade_ms = fade;
-            if was_paused {
-                p.resume();
-            } else {
-                p.pause();
-            }
-        }
-        self.paused = !was_paused;
-        self.last_tick = Instant::now();
-        self.sync_discord();
-        self.sync_media();
-    }
-
-    /// tells last.fm which song is playing
-    fn announce(&self) {
-        let Some(t) = self.queue.current.clone() else { return };
-        // private songs are never sent to last.fm
-        if !self.settings.scrobble || !self.scrobbling() || self.flags.private.contains(&t.path) {
-            return;
-        }
-        let (creds, (artist, title, album)) = (self.creds(), self.meta(&t));
-        std::thread::spawn(move || {
-            let _ = lastfm::now_playing(&creds, &artist, &title, &album, t.duration);
-        });
-    }
-
-    pub fn next_track(&mut self, manual: bool) {
-        match self.queue.next(manual) {
-            Some(t) => self.start_track(t),
-            None => {
-                if let Some(p) = self.player.as_mut() {
-                    p.stop();
-                }
-                self.paused = true;
-                self.sync_discord();
-                self.sync_media();
-            }
-        }
-    }
-
-    pub fn prev_track(&mut self) {
-        if self.position() > 3.0 {
-            self.seek(0.0);
-        } else if let Some(t) = self.queue.prev() {
-            self.start_track(t);
-        } else {
-            self.seek(0.0);
-        }
-    }
-
-    pub fn seek(&mut self, secs: f32) {
-        if let Some(p) = self.player.as_ref() {
-            p.seek(secs);
-        }
-        self.last_lyric = None;
-        self.sync_discord();
-        self.sync_media();
-    }
-
-    pub fn set_volume(&mut self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
-        if let Some(p) = self.player.as_mut() {
-            p.set_volume(v);
-        }
-        self.settings.volume = v;
-        self.settings_dirty = true;
-    }
-
-    pub fn set_shuffle(&mut self, on: bool) {
-        self.queue.set_shuffle(on);
-        self.settings.shuffle = on;
-        self.settings_dirty = true;
-    }
-
-    pub fn cycle_repeat(&mut self) {
-        self.queue.repeat = match self.queue.repeat {
-            Repeat::Off => Repeat::All,
-            Repeat::All => Repeat::One,
-            Repeat::One => Repeat::Off,
-        };
-        self.settings.repeat = self.queue.repeat;
-        self.settings_dirty = true;
-    }
-
-    pub fn set_discord(&mut self, on: bool) {
-        self.settings.discord_enabled = on;
-        self.settings_dirty = true;
-        if on && self.settings.discord_app_id.trim().is_empty() {
-            self.say("set a discord application id in settings first");
-        }
-        self.sync_discord();
-    }
-
-    pub fn sync_discord(&mut self) {
-        if !self.settings.discord_enabled || !self.settings.activity_enabled || self.paused || self.queue.current.is_none() {
-            self.discord.clear();
-            return;
-        }
-        let Some(t) = self.queue.current.clone() else { return };
-        let start = now_unix() - self.position() as i64;
-        if self.flags.private.contains(&t.path) {
-            // others only see that something is playing, not what
-            if self.settings.private_mode == 1 {
-                self.discord.clear();
-            } else {
-                let s = &self.settings;
-                self.discord.set(Presence {
-                    app_id: s.discord_app_id.clone(),
-                    name: s.discord_name.clone(),
-                    details: s.private_details.clone(),
-                    state: s.private_state.clone(),
-                    large_text: String::new(),
-                    large_image: None,
-                    start,
-                    end: None,
-                    // the status line shows the first line ("???")
-                    status_display: 2,
-                });
-            }
-            return;
-        }
-        let (a, ti, al) = self.meta(&t);
-        let dur = self.duration();
-        let s = &self.settings;
-        let exp = |tpl: &str| tpl.replace("{title}", &ti).replace("{artist}", &a).replace("{album}", &al);
-        let image = self.cover_urls.get(&t.path).filter(|u| u.starts_with("http")).cloned();
-        self.discord.set(Presence {
-            app_id: s.discord_app_id.clone(),
-            name: s.discord_name.clone(),
-            details: exp(&s.discord_details),
-            state: exp(&s.discord_state),
-            large_text: exp(&s.discord_large_text),
-            large_image: if s.discord_cover { image } else { None },
-            start,
-            end: if dur > 0.0 { Some(start + dur as i64) } else { None },
-            status_display: s.discord_status,
-        });
-    }
-
-    pub fn sync_media(&mut self) {
-        let meta = self.queue.current.clone().map(|t| (self.meta(&t), t.duration));
-        let pos = self.position();
-        let paused = self.paused;
-        let cover = self.cover_file.as_ref().map(|f| format!("file://{f}"));
-        let Some(mc) = self.media.as_mut() else { return };
-        if let Some(((a, t, al), dur)) = &meta {
-            let _ = mc.set_metadata(MediaMetadata {
-                title: Some(t),
-                artist: Some(a),
-                album: Some(al),
-                cover_url: cover.as_deref(),
-                duration: Some(Duration::from_secs(*dur as u64)),
-            });
-        }
-        let progress = Some(MediaPosition(Duration::from_secs_f32(pos)));
-        let _ = mc.set_playback(if paused {
-            MediaPlayback::Paused { progress }
-        } else {
-            MediaPlayback::Playing { progress }
-        });
-    }
-
-    fn handle_media(&mut self, e: MediaControlEvent) {
-        match e {
-            MediaControlEvent::Play => {
-                if self.paused {
-                    self.toggle_pause();
-                }
-            }
-            MediaControlEvent::Pause | MediaControlEvent::Stop => {
-                if !self.paused {
-                    self.toggle_pause();
-                }
-            }
-            MediaControlEvent::Toggle => self.toggle_pause(),
-            MediaControlEvent::Next => self.next_track(true),
-            MediaControlEvent::Previous => self.prev_track(),
-            MediaControlEvent::SetPosition(MediaPosition(d)) => self.seek(d.as_secs_f32()),
-            MediaControlEvent::SeekBy(dir, d) => {
-                let delta = d.as_secs_f32();
-                let target = match dir {
-                    SeekDirection::Forward => self.position() + delta,
-                    SeekDirection::Backward => self.position() - delta,
-                };
-                self.seek(target);
-            }
-            MediaControlEvent::Seek(dir) => {
-                let target = match dir {
-                    SeekDirection::Forward => self.position() + 5.0,
-                    SeekDirection::Backward => self.position() - 5.0,
-                };
-                self.seek(target);
-            }
-            _ => {}
-        }
-    }
-
-    pub fn flush_pending(&mut self) {
-        if self.sending || self.pending.is_empty() || !self.logged_in() {
-            return;
-        }
-        self.sending = true;
-        let batch = self.pending.clone();
-        let creds = self.creds();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let (sent, r) = lastfm::scrobble(&creds, &batch);
-            run(&tx, &ctx, move |a| {
-                a.sending = false;
-                // they stay in the file until they have arrived, so closing the app now loses nothing
-                a.pending.drain(..sent.min(a.pending.len()));
-                config::save("pending.json", &a.pending);
-                match r {
-                    Err(e) => a.say(format!("scrobble failed, will retry later ({e})")),
-                    // (one that was added in the meantime)
-                    Ok(()) => a.flush_pending(),
-                }
-            });
-        });
-    }
-
-    fn scrobble_now(&mut self) {
-        let Some(t) = self.queue.current.clone() else { return };
-        if self.flags.private.contains(&t.path) {
-            return;
-        }
-        let (artist, title, album) = self.meta(&t);
-        let entry = ScrobbleEntry {
-            artist,
-            title,
-            album,
-            timestamp: self.started_unix,
-            duration: t.duration,
-        };
-        self.pending.push(entry);
-        config::save("pending.json", &self.pending);
-        self.flush_pending();
     }
 
     pub fn open_match_win(&mut self, i: usize) {
@@ -2231,6 +1471,7 @@ impl App {
             }
             Act::DeletePlaylist(i) => self.confirm_delete = Some(i),
             Act::PlaylistImage(i) => self.pick_playlist_image(i),
+            Act::ExportPlaylist(i) => self.export_playlist(i),
             Act::ClearPlaylistImage(i) => {
                 if let Some(l) = self.playlists.lists.get_mut(i) {
                     l.image.clear();
@@ -2241,239 +1482,6 @@ impl App {
                 self.view = v;
             }
             Act::Select { vi, ctrl, shift } => self.select(vi, ctrl, shift),
-        }
-    }
-
-    pub fn create_playlist(&mut self, name: &str) {
-        let name = name.trim();
-        if name.is_empty() {
-            return;
-        }
-        self.playlists.lists.push(Playlist {
-            name: name.to_string(),
-            tracks: vec![],
-            image: String::new(),
-        });
-        self.playlists_dirty = true;
-        self.view = View::Playlist(self.playlists.lists.len() - 1);
-    }
-
-    pub fn delete_playlist(&mut self, i: usize) {
-        if i < self.playlists.lists.len() {
-            self.playlists.lists.remove(i);
-            self.playlists_dirty = true;
-            self.data_version += 1;
-            // only leave the page when it was the deleted playlist; later ones move up by one
-            if let View::Playlist(v) = self.view {
-                if v == i {
-                    self.view = View::Songs;
-                } else if v > i {
-                    self.view = View::Playlist(v - 1);
-                }
-            }
-            self.rename_playlist = None;
-        }
-    }
-
-    pub fn pick_playlist_image(&self, idx: usize) {
-        let Some(name) = self.playlists.lists.get(idx).map(|l| l.name.clone()) else { return };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || match dialog::pick(dialog::Kind::Image) {
-            Ok(Some(f)) => {
-                let dir = config::dir().join("playlist_art");
-                let _ = std::fs::create_dir_all(&dir);
-                let gif = f.to_lowercase().ends_with(".gif");
-                let ext = if gif { "gif" } else { "png" };
-                let dest = dir.join(format!("{:x}.{ext}", md5::compute(format!("{f}{}", now_unix()).as_bytes())));
-                let still = library::load_image_file(&f, 512);
-                let saved = if gif {
-                    // kept as it is, so it goes on moving
-                    still.is_some() && std::fs::copy(&f, &dest).is_ok()
-                } else {
-                    still
-                        .and_then(|(s, rgba)| image::RgbaImage::from_raw(s[0] as u32, s[1] as u32, rgba))
-                        .map(|img| img.save(&dest).is_ok())
-                        .unwrap_or(false)
-                };
-                run(&tx, &ctx, move |a| {
-                    if saved {
-                        let at = if a.playlists.lists.get(idx).map_or(false, |l| l.name == name) {
-                            Some(idx)
-                        } else {
-                            a.playlists.lists.iter().position(|l| l.name == name)
-                        };
-                        if let Some(l) = at.and_then(|i| a.playlists.lists.get_mut(i)) {
-                            let old = format!("pl:{}", l.image);
-                            l.image = dest.to_string_lossy().to_string();
-                            a.art.remove(&old);
-                            a.art_pending.remove(&old);
-                            a.playlists_dirty = true;
-                        }
-                    } else {
-                        a.say("could not read that image");
-                    }
-                });
-            }
-            Ok(None) => {}
-            Err(e) => run(&tx, &ctx, move |a| a.say(e)),
-        });
-    }
-
-    pub fn load_profile(&mut self, name: &str) {
-        if let Some(p) = self.profiles.iter().find(|p| p.name == name).cloned() {
-            self.right_open = p.show_right_panel;
-            self.profile_name = p.name.clone();
-            self.settings.active_profile = p.name.clone();
-            self.ui = p;
-            self.color_base.clear();
-            self.theme_dirty = true;
-            self.force_panel_width = true;
-            self.settings_dirty = true;
-        }
-    }
-
-    fn color_slot<'a>(ui: &'a mut UiProfile, key: &str) -> Option<&'a mut [u8; 3]> {
-        Some(match key {
-            "accent" => &mut ui.accent,
-            "background" => &mut ui.background,
-            "panel" => &mut ui.panel,
-            "surface" => &mut ui.surface,
-            "text" => &mut ui.text,
-            "muted" => &mut ui.muted,
-            "shadow_color" => &mut ui.text_fx.shadow_color,
-            "outline_color" => &mut ui.text_fx.outline_color,
-            _ => return None,
-        })
-    }
-
-    /// Colours that follow the album cover are replaced every frame while the cover is known.
-    /// The colours the user picked are kept in `color_base` and are what gets saved.
-    pub fn sync_cover_colors(&mut self) {
-        let follow: Vec<String> = self.ui.cover_colors.iter().cloned().collect();
-        // entries that stopped following get their own colour back
-        let stale: Vec<String> = self.color_base.keys().filter(|k| !follow.contains(k)).cloned().collect();
-        for k in stale {
-            if let Some(v) = self.color_base.remove(&k) {
-                if let Some(slot) = Self::color_slot(&mut self.ui, &k) {
-                    *slot = v;
-                }
-                self.theme_dirty = true;
-            }
-        }
-        let cc = self.cover_color;
-        for k in follow {
-            let Some(cur) = Self::color_slot(&mut self.ui, &k).map(|s| *s) else { continue };
-            let base = *self.color_base.entry(k.clone()).or_insert(cur);
-            let want = match cc {
-                Some(cc) => gfx::derive_from_cover(&k, cc, base),
-                None => base,
-            };
-            if let Some(slot) = Self::color_slot(&mut self.ui, &k) {
-                if *slot != want {
-                    *slot = want;
-                    self.theme_dirty = true;
-                }
-            }
-        }
-    }
-
-    /// The profile as it should be stored: with the user's own colours, not the cover-derived ones.
-    pub fn ui_for_save(&self) -> UiProfile {
-        let mut p = self.ui.clone();
-        for (k, v) in &self.color_base {
-            if let Some(slot) = Self::color_slot(&mut p, k) {
-                *slot = *v;
-            }
-        }
-        p
-    }
-
-    /// A sticker with the colours that follow the album cover filled in.
-    pub fn eff_sticker(&self, mut s: config::Sticker) -> config::Sticker {
-        if let Some(cc) = self.cover_color {
-            for k in s.cover_follow.clone() {
-                match k.as_str() {
-                    "color" => s.color = cc,
-                    "color2" => s.color2 = gfx::derive_from_cover("accent_dark", cc, s.color2),
-                    "tint" => s.tint = Some(cc),
-                    _ => {}
-                }
-            }
-        }
-        s
-    }
-
-    pub fn save_profile(&mut self) {
-        let name = self.profile_name.trim().to_string();
-        if name.is_empty() {
-            self.say("give the profile a name first");
-            return;
-        }
-        self.ui.name = name.clone();
-        let saved = self.ui_for_save();
-        match self.profiles.iter_mut().find(|p| p.name == name) {
-            Some(p) => *p = saved,
-            None => self.profiles.push(saved),
-        }
-        self.settings.active_profile = name.clone();
-        self.settings_dirty = true;
-        self.profiles_dirty = true;
-        self.say(format!("saved profile {name}"));
-    }
-
-    pub fn delete_profile(&mut self) {
-        if self.profiles.len() <= 1 {
-            self.say("keep at least one profile");
-            return;
-        }
-        let name = self.ui.name.clone();
-        self.profiles.retain(|p| p.name != name);
-        self.profiles_dirty = true;
-        let first = self.profiles[0].name.clone();
-        self.load_profile(&first);
-    }
-
-    pub fn export_profile(&self) {
-        let p = self.ui_for_save();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || match dialog::pick(dialog::Kind::SaveProfile) {
-            Ok(Some(dest)) => {
-                let r = crate::zcfg::export(&p, &dest);
-                run(&tx, &ctx, move |a| match r {
-                    Ok(()) => a.say(format!("exported to {dest}")),
-                    Err(e) => a.say(format!("export failed: {e}")),
-                });
-            }
-            Ok(None) => {}
-            Err(e) => run(&tx, &ctx, move |a| a.say(e)),
-        });
-    }
-
-    pub fn import_profile_dialog(&self) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || match dialog::pick(dialog::Kind::Profile) {
-            Ok(Some(f)) => run(&tx, &ctx, move |a| a.import_profile(&f)),
-            Ok(None) => {}
-            Err(e) => run(&tx, &ctx, move |a| a.say(e)),
-        });
-    }
-
-    pub fn import_profile(&mut self, path: &str) {
-        match crate::zcfg::import(path) {
-            Ok(mut p) => {
-                let base = p.name.clone();
-                let mut n = 2;
-                while self.profiles.iter().any(|x| x.name == p.name) {
-                    p.name = format!("{base} {n}");
-                    n += 1;
-                }
-                let name = p.name.clone();
-                self.profiles.push(p);
-                self.profiles_dirty = true;
-                self.load_profile(&name);
-                self.say(format!("imported profile {name}"));
-            }
-            Err(e) => self.say(format!("import failed: {e}")),
         }
     }
 
@@ -2551,145 +1559,6 @@ impl App {
                     }
                 }
             });
-        }
-    }
-
-    /// Writes everything, changed or not.
-    pub fn save_all(&mut self) {
-        self.settings_dirty = true;
-        self.playlists_dirty = true;
-        self.profiles_dirty = true;
-        self.flags_dirty = true;
-        self.cover_urls_dirty = true;
-        self.save_changed();
-        config::save_compact("matches.json", &self.matches);
-        config::save("pending.json", &self.pending);
-    }
-
-    fn unsaved(&self) -> bool {
-        self.settings_dirty || self.playlists_dirty || self.profiles_dirty || self.flags_dirty || self.cover_urls_dirty
-    }
-
-    /// Writes the files whose contents changed. (Matches and scrobbles are written where they change.)
-    fn save_changed(&mut self) {
-        if std::mem::take(&mut self.settings_dirty) {
-            config::save("settings.json", &self.settings);
-        }
-        if std::mem::take(&mut self.playlists_dirty) {
-            config::save("playlists.json", &self.playlists);
-        }
-        if std::mem::take(&mut self.profiles_dirty) {
-            config::save("profiles.json", &self.profiles);
-        }
-        if std::mem::take(&mut self.flags_dirty) {
-            config::save("songflags.json", &self.flags);
-        }
-        if std::mem::take(&mut self.cover_urls_dirty) {
-            config::save_compact("cover_urls.json", &self.cover_urls);
-        }
-        // (sharing playlists is a setting, so this may have changed with either file)
-        self.share_lists();
-        self.last_save = Instant::now();
-    }
-
-    /// Writes what is playing (song, position, queue) so the next start can pick it up.
-    pub fn save_session(&mut self) {
-        use std::hash::{Hash, Hasher};
-        let q = &self.queue;
-        let now = match &q.current {
-            Some(cur) => config::SessionNow { current: cur.path.clone(), position: self.position(), pos: q.pos, from_user: q.from_user },
-            None => config::SessionNow::default(),
-        };
-        // the queue can be thousands of songs long: it is only written when it is a different one
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        q.current.is_some().hash(&mut h);
-        q.shuffle.hash(&mut h);
-        for t in q.context.iter().chain(&q.original).chain(&q.user) {
-            t.path.hash(&mut h);
-        }
-        (q.context.len(), q.original.len()).hash(&mut h);
-        let print = h.finish();
-        if self.session_saved != Some(print) {
-            let s = match &q.current {
-                Some(_) => config::Session {
-                    current: now.current.clone(),
-                    position: now.position,
-                    context: q.context.iter().map(|t| t.path.clone()).collect(),
-                    original: q.original.iter().map(|t| t.path.clone()).collect(),
-                    pos: now.pos,
-                    user: q.user.iter().map(|t| t.path.clone()).collect(),
-                    shuffle: q.shuffle,
-                    from_user: now.from_user,
-                },
-                None => config::Session::default(),
-            };
-            config::save_compact("session.json", &s);
-            self.session_saved = Some(print);
-        }
-        config::save_compact("session_now.json", &now);
-    }
-
-    /// Brings back the song and queue from the last session, paused at the saved position.
-    fn restore_session(&mut self) {
-        let s = config::load_session();
-        if s.current.is_empty() {
-            return;
-        }
-        let find = |app: &Self, p: &str| app.by_path.get(p).and_then(|&i| app.library.get(i)).cloned();
-        let Some(cur) = find(self, &s.current) else { return };
-        if !std::path::Path::new(&cur.path).exists() {
-            return;
-        }
-        let list = |app: &Self, v: &[String]| v.iter().filter_map(|p| find(app, p)).collect::<Vec<Song>>();
-        let (context, original, user) = (list(self, &s.context), list(self, &s.original), list(self, &s.user));
-        self.queue.context = context;
-        self.queue.original = original;
-        // tracks missing from the library shift indexes, so find the current song again
-        let len = self.queue.context.len();
-        self.queue.pos = self.queue.context.iter().position(|t| t.path == cur.path).or(s.pos.filter(|p| *p < len));
-        self.queue.user = user.into();
-        self.queue.shuffle = s.shuffle;
-        self.queue.from_user = s.from_user;
-        self.queue.current = Some(cur.clone());
-        self.restoring = true;
-        self.start_track(cur);
-        self.restoring = false;
-        if self.player.as_ref().map(|p| p.has_track()).unwrap_or(false) {
-            // stop a little before the very end so "finish the rest" still has a rest
-            let dur = self.duration();
-            let pos = if dur > 5.0 { s.position.min(dur - 3.0) } else { s.position };
-            if let Some(p) = self.player.as_mut() {
-                if pos > 1.0 {
-                    p.seek(pos);
-                }
-            }
-        }
-        self.apply_identity();
-    }
-
-    /// Ctrl+R: saves everything, starts a fresh copy of the app and closes this one.
-    pub fn restart(&mut self) {
-        self.save_all();
-        self.save_session();
-        if let Some(exe) = crate::update::exe() {
-            let _ = std::process::Command::new(exe)
-                .args(std::env::args().skip(1))
-                .env("SLOPPIFY_RESTART_DELAY_MS", "600")
-                .spawn();
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else {
-            self.say("could not find the program to restart it");
-        }
-    }
-
-    fn autosave(&mut self) {
-        // while music plays, keep the resume point fresh in case the app is killed
-        if self.queue.current.is_some() && !self.paused && self.last_session_save.elapsed() > Duration::from_secs(10) {
-            self.save_session();
-            self.last_session_save = Instant::now();
-        }
-        if self.unsaved() && self.last_save.elapsed() > Duration::from_secs(1) {
-            self.save_changed();
         }
     }
 
@@ -2820,105 +1689,6 @@ impl App {
         }
     }
 
-    fn advance_after_transition(&mut self) {
-        let promoted = self.player.as_mut().map(|p| p.promote()).unwrap_or(false);
-        match self.queue.next(false) {
-            Some(t) => {
-                let same = self.player.as_ref().and_then(|p| p.current_path()).as_deref() == Some(t.path.as_str());
-                if promoted && same {
-                    self.begin_track(t);
-                } else {
-                    self.start_track(t);
-                }
-            }
-            None => {
-                if let Some(p) = self.player.as_mut() {
-                    p.stop();
-                }
-                self.paused = true;
-                self.sync_discord();
-                self.sync_media();
-            }
-        }
-    }
-
-    pub fn tick(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f32();
-        self.last_tick = now;
-        let (fade, cf, gapless) = (self.settings.fade_ms, self.settings.crossfade_ms, self.settings.gapless);
-        let exp = self.settings.volume_exp;
-        let pause_fade = self.settings.pause_fade_ms;
-        self.dance_tick(dt.min(0.1));
-        if let Some(p) = self.player.as_mut() {
-            p.fade_ms = fade;
-            p.pause_fade_ms = pause_fade;
-            if (p.exp - exp).abs() > 0.001 {
-                p.set_exp(exp);
-            }
-            p.set_eq(self.settings.eq_on, self.settings.eq_bands);
-        }
-        let has = self.player.as_ref().map(|p| p.has_track()).unwrap_or(false);
-        if self.queue.current.is_none() || !has {
-            return;
-        }
-        if !self.paused {
-            self.played += dt.min(1.0);
-        }
-        // two neighbouring songs of the same group are one piece: never crossfade them, always have the next one ready
-        let next = self.queue.peek_next();
-        let in_group_next = self.settings.group_seamless && {
-            let cur_g = self.queue.current.as_ref().and_then(|t| self.queue.group_id(&t.path));
-            let next_g = next.as_ref().and_then(|t| self.queue.group_id(&t.path));
-            cur_g.is_some() && cur_g == next_g
-        };
-        let want = next.filter(|_| gapless || cf > 0 || in_group_next);
-        let (dur, pos, paused) = (self.duration(), self.position(), self.paused);
-        // a song shorter than the crossfade would be faded out as soon as it starts
-        let cf = cf.min((dur * 500.0) as u32);
-        let mut action = 0;
-        if let Some(p) = self.player.as_mut() {
-            // songs that run straight into each other also lose the silence at the join
-            p.set_trim(in_group_next || (gapless && cf == 0));
-            match &want {
-                Some(w) => p.preload(&w.path),
-                None => p.clear_next(),
-            }
-            let remaining = dur - pos;
-            if cf > 0 && !in_group_next && !paused && p.next_path().is_some() && dur > 0.0 && remaining > 0.0 && remaining <= cf as f32 / 1000.0 {
-                p.begin_crossfade(cf);
-                action = 1;
-            } else if p.current_finished() {
-                action = if p.next_started() { 1 } else { 2 };
-            }
-        }
-        match action {
-            1 => self.advance_after_transition(),
-            2 => self.next_track(false),
-            _ => {}
-        }
-        // a listen counts after half the song, or four minutes of a long one
-        if !self.counted {
-            let dur = self.duration();
-            if dur > 0.0 && self.played >= (dur * 0.5).min(240.0) {
-                self.counted = true;
-                if let Some(t) = self.queue.current.as_ref() {
-                    let stat = self.plays.entry(t.path.clone()).or_default();
-                    stat.count += 1;
-                    stat.last = now_unix() as u64;
-                    config::save_compact("plays.json", &self.plays);
-                }
-            }
-        }
-        if !self.scrobbled && self.settings.scrobble && self.scrobbling() {
-            let dur = self.duration();
-            if dur >= 30.0 && self.played >= (dur * 0.5).min(240.0) {
-                self.scrobbled = true;
-                self.scrobble_now();
-            }
-        }
-    }
-
     /// Returns how long to wait before the next one.
     pub fn background_tick(&mut self) -> Duration {
         self.poll();
@@ -2994,7 +1764,7 @@ impl App {
         if self.confirm_delete.take().is_some() || self.share.take().is_some() || self.song_info.take().is_some() {
             return true;
         }
-        if self.match_win.take().is_some() || self.meta_win.take().is_some() {
+        if self.imported.take().is_some() || self.match_win.take().is_some() || self.meta_win.take().is_some() {
             return true;
         }
         if !self.dropped.is_empty() {
@@ -3021,6 +1791,8 @@ impl App {
         for f in files {
             if f.to_lowercase().ends_with(".zcfg") {
                 self.import_profile(&f);
+            } else if listfile::is_list(&f) {
+                self.import_playlist(&f);
             } else if self.by_path.contains_key(&f) {
                 songs.push(f);
             } else if let Some(mut t) = library::read_one(&f) {

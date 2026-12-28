@@ -1,12 +1,83 @@
-//! The controls of the editor. They keep their own colours, so the editor stays readable whatever look is being made.
+//! The controls of the editor. The window has the colours of the theme, but what is written on it always stands out, so
+//! the editor stays readable whatever look is being made.
 use super::icons::paint_plain;
+use crate::theme::{c, mix};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Layout, Rect, Response, RichText, Rounding, Sense, Stroke, TextStyle, Ui};
+use std::cell::Cell;
 
-pub const BG: Color32 = Color32::from_rgb(24, 25, 29);
-pub const CARD: Color32 = Color32::from_rgb(34, 35, 41);
-pub const LINE: Color32 = Color32::from_rgb(58, 60, 70);
-pub const TEXT: Color32 = Color32::from_rgb(238, 239, 242);
-pub const MUTED: Color32 = Color32::from_rgb(154, 157, 168);
+/// The colours of the editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    bg: Color32,
+    card: Color32,
+    line: Color32,
+    text: Color32,
+    muted: Color32,
+    /// text boxes and slider rails
+    well: Color32,
+    /// buttons: at rest, under the pointer, pressed
+    button: [Color32; 3],
+}
+
+impl Look {
+    /// Everything is worked out from the background, so it fits to it and can be told apart from it. The text colours of
+    /// the theme are only used where they can be read.
+    fn new(background: [u8; 3], text: [u8; 3], muted: [u8; 3]) -> Self {
+        let bg = c(background);
+        let ink = if light(bg) { Color32::from_gray(16) } else { Color32::from_gray(245) };
+        let step = |t: f32| mix(bg, ink, t);
+        let readable = |own: [u8; 3], least: f32, other: Color32| if contrast(c(own), bg) >= least { c(own) } else { other };
+        Self {
+            bg,
+            card: step(0.05),
+            line: step(0.17),
+            text: readable(text, 7.0, ink),
+            muted: readable(muted, 4.5, step(0.68)),
+            well: mix(bg, if light(bg) { Color32::WHITE } else { Color32::BLACK }, 0.35),
+            button: [step(0.13), step(0.21), step(0.28)],
+        }
+    }
+}
+
+thread_local!(static LOOK: Cell<Look> = Cell::new(Look::new([24, 25, 29], [238, 239, 242], [154, 157, 168])));
+
+/// Takes over the colours of the theme. Called before the editor is drawn.
+pub fn follow_theme(background: [u8; 3], text: [u8; 3], muted: [u8; 3]) {
+    LOOK.set(Look::new(background, text, muted));
+}
+
+pub fn bg() -> Color32 {
+    LOOK.get().bg
+}
+fn card() -> Color32 {
+    LOOK.get().card
+}
+pub fn line() -> Color32 {
+    LOOK.get().line
+}
+pub fn text() -> Color32 {
+    LOOK.get().text
+}
+pub fn muted() -> Color32 {
+    LOOK.get().muted
+}
+
+/// how bright a colour looks, from 0 to 1
+fn luminance(col: Color32) -> f32 {
+    let f = |v: u8| egui::ecolor::linear_f32_from_gamma_u8(v);
+    0.2126 * f(col.r()) + 0.7152 * f(col.g()) + 0.0722 * f(col.b())
+}
+
+/// how well two colours can be told apart, from 1 to 21 (as in the web's accessibility rules)
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// whether dark text is the better one on this colour
+fn light(col: Color32) -> bool {
+    contrast(col, Color32::from_gray(16)) > contrast(col, Color32::from_gray(245))
+}
 
 const ROW: f32 = 26.0;
 /// how much of a row the name takes
@@ -14,11 +85,12 @@ const LABEL: f32 = 0.42;
 
 /// The highlight colour of the editor: the one of the theme, unless it would hardly show.
 pub fn accent(theme: [u8; 3]) -> Color32 {
-    let [r, g, b] = theme.map(|v| v as f32 / 255.0);
-    if 0.3 * r + 0.59 * g + 0.11 * b < 0.3 {
-        Color32::from_rgb(122, 170, 255)
+    if contrast(c(theme), bg()) >= 2.5 {
+        c(theme)
+    } else if light(bg()) {
+        Color32::from_rgb(30, 80, 190)
     } else {
-        Color32::from_rgb(theme[0], theme[1], theme[2])
+        Color32::from_rgb(122, 170, 255)
     }
 }
 
@@ -34,28 +106,32 @@ pub fn faint(c: Color32, strength: f32) -> Color32 {
 /// Gives everything added to `ui` from here on the look of the editor.
 pub fn dress(ui: &mut Ui, accent: Color32) {
     let s = ui.style_mut();
-    let mut v = egui::Visuals::dark();
+    let look = LOOK.get();
+    let mut v = if light(look.bg) { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = None;
-    v.extreme_bg_color = Color32::from_rgb(16, 17, 20);
+    v.extreme_bg_color = look.well;
+    v.window_fill = look.bg;
+    v.panel_fill = look.bg;
+    v.window_stroke = Stroke::new(1.0_f32, look.line);
     v.selection.bg_fill = accent;
     v.selection.stroke = Stroke::new(1.0_f32, ink(accent));
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
     for (w, fill) in [
-        (&mut v.widgets.noninteractive, CARD),
-        (&mut v.widgets.inactive, Color32::from_rgb(52, 54, 63)),
-        (&mut v.widgets.hovered, Color32::from_rgb(68, 70, 82)),
-        (&mut v.widgets.active, Color32::from_rgb(82, 85, 99)),
-        (&mut v.widgets.open, Color32::from_rgb(68, 70, 82)),
+        (&mut v.widgets.noninteractive, card()),
+        (&mut v.widgets.inactive, look.button[0]),
+        (&mut v.widgets.hovered, look.button[1]),
+        (&mut v.widgets.active, look.button[2]),
+        (&mut v.widgets.open, look.button[1]),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::NONE;
         w.rounding = Rounding::same(6.0);
-        w.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        w.fg_stroke = Stroke::new(1.0_f32, text());
         w.expansion = 0.0;
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line());
     s.visuals = v;
     s.text_styles = [(TextStyle::Heading, 17.0), (TextStyle::Body, 13.5), (TextStyle::Button, 13.5), (TextStyle::Small, 11.5)]
         .into_iter()
@@ -72,10 +148,10 @@ pub fn dress(ui: &mut Ui, accent: Color32) {
 
 /// A card with a name above its rows.
 pub fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().fill(CARD).rounding(9.0).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+    egui::Frame::none().fill(card()).rounding(9.0).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !title.is_empty() {
-            ui.label(RichText::new(title).strong().color(TEXT));
+            ui.label(RichText::new(title).strong().color(text()));
         }
         add(ui);
     });
@@ -83,7 +159,7 @@ pub fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 pub fn hint(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).small().color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).small().color(muted())).wrap());
 }
 
 /// writes `text` into `area`, cut off with "..." when it is too long
@@ -99,7 +175,7 @@ fn write(ui: &Ui, area: Rect, text: &str, color: Color32, right: bool) -> bool {
 fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let split = rect.left() + rect.width() * LABEL;
-    if write(ui, Rect::from_min_max(rect.min, pos2(split - 6.0, rect.bottom())), label, TEXT, false) {
+    if write(ui, Rect::from_min_max(rect.min, pos2(split - 6.0, rect.bottom())), label, text(), false) {
         resp.on_hover_text(label);
     }
     let right = Rect::from_min_max(pos2(split, rect.top()), rect.max);
@@ -110,9 +186,9 @@ fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn icon_button(ui: &mut Ui, name: &str, size: f32, enabled: bool, tip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, faint(Color32::WHITE, 0.1));
+        ui.painter().rect_filled(rect, 6.0, faint(text(), 0.1));
     }
-    let col = if !enabled { faint(MUTED, 0.35) } else if resp.hovered() { TEXT } else { MUTED };
+    let col = if !enabled { faint(muted(), 0.35) } else if resp.hovered() { text() } else { muted() };
     paint_plain(ui.painter(), name, rect.center(), size * 0.3, col);
     let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
@@ -153,14 +229,14 @@ pub fn toggle(ui: &mut Ui, label: &str, on: &mut bool) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
-    let cut = write(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 44.0, rect.bottom())), label, TEXT, false);
+    let cut = write(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 44.0, rect.bottom())), label, text(), false);
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.1);
     let track = Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), vec2(34.0, 18.0));
     let accent = ui.visuals().selection.bg_fill;
     let off = ui.style().interact(&resp).bg_fill;
     ui.painter().rect_filled(track, 9.0, egui::lerp(egui::Rgba::from(off)..=egui::Rgba::from(accent), t));
     let knob = egui::lerp((track.left() + 9.0)..=(track.right() - 9.0), t);
-    ui.painter().circle_filled(pos2(knob, track.center().y), 6.5, if *on { ink(accent) } else { MUTED });
+    ui.painter().circle_filled(pos2(knob, track.center().y), 6.5, if *on { ink(accent) } else { muted() });
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if cut { resp.on_hover_text(label) } else { resp }
 }
@@ -207,7 +283,7 @@ pub fn file(ui: &mut Ui, label: &str, path: &str, none: &str) -> Picked {
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| none.to_string());
         let (area, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-        write(ui, area, &name, MUTED, true);
+        write(ui, area, &name, muted(), true);
         if !path.is_empty() {
             resp.on_hover_text(path);
         }
@@ -232,7 +308,7 @@ pub fn color(ui: &mut Ui, id: &str, label: &str, col: &mut [u8; 3], open: &mut O
     let is_open = open.as_deref() == Some(id);
     row(ui, label, |ui| {
         let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
-        let ring = if is_open || resp.hovered() { TEXT } else { LINE };
+        let ring = if is_open || resp.hovered() { text() } else { line() };
         ui.painter().rect(rect, 5.0, Color32::from_rgb(col[0], col[1], col[2]), Stroke::new(if is_open { 2.0_f32 } else { 1.0_f32 }, ring));
         if !on && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             *open = if is_open { None } else { Some(id.to_string()) };
@@ -254,7 +330,7 @@ pub fn color(ui: &mut Ui, id: &str, label: &str, col: &mut [u8; 3], open: &mut O
         }
         if !on {
             let hex = format!("#{:02x}{:02x}{:02x}", col[0], col[1], col[2]);
-            ui.label(RichText::new(hex).monospace().color(MUTED));
+            ui.label(RichText::new(hex).monospace().color(muted()));
         }
     });
     // while the cover decides there is nothing to pick
@@ -358,7 +434,7 @@ fn picker(ui: &mut Ui, id: &str, col: &mut [u8; 3]) {
     let mut text: String = ui.data(|d| d.get_temp(hex_key)).unwrap_or_else(|| now.clone());
     let field = ui
         .horizontal(|ui| {
-            ui.label(RichText::new("hex").color(MUTED));
+            ui.label(RichText::new("hex").color(muted()));
             ui.add(egui::TextEdit::singleline(&mut text).id(hex_key).desired_width(80.0))
         })
         .inner;
@@ -386,11 +462,11 @@ pub fn page_tab(ui: &mut Ui, on: bool, icon: &str, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
     let accent = ui.visuals().selection.bg_fill;
     if on || resp.hovered() {
-        ui.painter().rect_filled(rect, 7.0, if on { faint(accent, 0.2) } else { faint(Color32::WHITE, 0.05) });
+        ui.painter().rect_filled(rect, 7.0, if on { faint(accent, 0.2) } else { faint(text(), 0.05) });
     }
-    let col = if on { accent } else { MUTED };
+    let col = if on { accent } else { muted() };
     paint_plain(ui.painter(), icon, pos2(rect.left() + 15.0, rect.center().y), 6.5, col);
-    ui.painter().text(pos2(rect.left() + 29.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if on { TEXT } else { MUTED });
+    ui.painter().text(pos2(rect.left() + 29.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if on { text() } else { muted() });
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
@@ -404,7 +480,29 @@ mod tests {
             let (h, s, v) = rgb_to_hsv(c);
             assert_eq!(hsv_to_rgb(h, s, v), c);
         }
+        follow_theme([15, 15, 15], [255, 255, 255], [179, 179, 179]);
         assert_eq!(accent([10, 10, 30]), Color32::from_rgb(122, 170, 255), "too dark to see");
+        assert_eq!(accent([255, 146, 98]), Color32::from_rgb(255, 146, 98));
+        follow_theme([250, 250, 250], [0, 0, 0], [90, 90, 90]);
+        assert_eq!(accent([255, 250, 200]), Color32::from_rgb(30, 80, 190), "too light to see");
         assert_eq!((ink(Color32::WHITE), ink(Color32::BLACK)), (Color32::from_gray(16), Color32::WHITE));
+    }
+
+    #[test]
+    fn the_editor_can_be_read_on_any_background() {
+        for bg in [[0, 0, 0], [15, 15, 15], [255, 255, 255], [250, 240, 200], [90, 20, 120], [128, 128, 128], [255, 0, 0], [20, 60, 200]] {
+            // (the worst case: text in the colour of the background)
+            for own in [bg, [255, 255, 255], [0, 0, 0]] {
+                let l = Look::new(bg, own, own);
+                assert_eq!(l.bg, c(bg), "it is the colour of the theme");
+                assert!(contrast(l.text, l.bg) >= 4.5, "text on {bg:?}: {}", contrast(l.text, l.bg));
+                assert!(contrast(l.text, l.button[0]) >= 3.0, "buttons on {bg:?}: {}", contrast(l.text, l.button[0]));
+                assert!(contrast(l.muted, l.bg) >= 2.0, "small text on {bg:?}: {}", contrast(l.muted, l.bg));
+                assert!(l.card != l.bg && l.line != l.card);
+            }
+        }
+        // the colours of the theme are kept where they are fine
+        let l = Look::new([15, 15, 15], [250, 250, 240], [179, 179, 179]);
+        assert_eq!((l.text, l.muted), (c([250, 250, 240]), c([179, 179, 179])));
     }
 }

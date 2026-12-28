@@ -387,7 +387,7 @@ fn similar(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
 }
 
-fn strip_number(s: &str) -> &str {
+pub fn strip_number(s: &str) -> &str {
     let t = s.trim_start();
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits == 0 || digits > 3 {

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.LruCache
 import android.util.Size
 import androidx.compose.runtime.*
@@ -27,11 +28,17 @@ data class Track(
     val duration: Long,
     val uri: String,
     val added: Long = 0,
+    val disc: Int = 1,
+    /** where the file is, from the top of the storage; empty for songs of the server */
+    val path: String = "",
 ) {
     val remote get() = id.startsWith("server:")
 }
 
 data class Playlist(val id: String, val name: String, val tracks: List<String>, val image: String?)
+
+/** what was playing when the app was last used: ids, the place in them, and the list they came from */
+data class Session(val queue: List<String>, val source: List<String>, val at: Int, val position: Long, val shuffle: Boolean, val repeat: Int)
 
 data class Colors(
     val accent: Int = 0xFF9262,
@@ -42,19 +49,26 @@ data class Colors(
     val rounding: Float = 6f,
 )
 
+/** what became of a playlist file: `missing` are the songs that are not in the library */
+data class Imported(val names: List<String>, val found: Int, val total: Int, val missing: List<String>)
+
 object Net {
-    fun get(url: String, password: String? = null): ByteArray? = runCatching {
+    fun get(url: String, password: String? = null): ByteArray? = fetch(url, password).second
+
+    /** the server's answer (0 when it could not be reached), and what it sent if that was fine */
+    fun fetch(url: String, password: String? = null): Pair<Int, ByteArray?> = runCatching {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 6000
         c.readTimeout = 15000
         c.setRequestProperty("User-Agent", "sloppify/1.0.0")
         if (!password.isNullOrEmpty()) c.setRequestProperty("Authorization", "Bearer $password")
         try {
-            if (c.responseCode == 200) c.inputStream.use { it.readBytes() } else null
+            val code = c.responseCode
+            code to if (code == 200) c.inputStream.use { it.readBytes() } else null
         } finally {
             c.disconnect()
         }
-    }.getOrNull()
+    }.getOrDefault(0 to null)
 }
 
 /** Everything that is kept between launches, and the two places songs come from. */
@@ -68,6 +82,10 @@ object Library {
         private set
     var playlists by mutableStateOf(listOf<Playlist>())
         private set
+
+    /** the playlists of the desktop app, while connected to it */
+    var shared by mutableStateOf(listOf<Playlist>())
+        private set
     var liked by mutableStateOf(listOf<String>())
         private set
     var colors by mutableStateOf(Colors())
@@ -76,6 +94,14 @@ object Library {
     var password by mutableStateOf("")
     var lockLyrics by mutableStateOf(true)
     var status by mutableStateOf("")
+    var sort by mutableStateOf("title")
+        private set
+
+    /** the first look for songs on the phone, and on the server, is over */
+    var scanned by mutableStateOf(false)
+        private set
+    var asked by mutableStateOf(false)
+        private set
 
     /** worked out again only when one of the lists changes */
     val all by derivedStateOf { local + remote }
@@ -99,6 +125,7 @@ object Library {
         server = prefs.getString("server", "") ?: ""
         password = prefs.getString("password", "") ?: ""
         lockLyrics = prefs.getBoolean("lockLyrics", true)
+        sort = prefs.getString("sort", "title") ?: "title"
         liked = strings(JSONArray(prefs.getString("liked", "[]")))
         read("playlists.json")?.let { raw ->
             val a = JSONArray(raw)
@@ -117,7 +144,29 @@ object Library {
         prefs.edit().putString("server", server).putString("password", password).putBoolean("lockLyrics", lockLyrics).apply()
     }
 
+    fun sortBy(by: String) {
+        sort = by
+        prefs.edit().putString("sort", by).apply()
+    }
+
     fun track(id: String) = byId[id]
+
+    /** the queue as it was, for the next launch */
+    fun session(): Session? = runCatching {
+        val o = JSONObject(read("session.json")!!)
+        Session(strings(o.getJSONArray("queue")), strings(o.getJSONArray("source")), prefs.getInt("at", 0), prefs.getLong("position", 0), prefs.getBoolean("shuffle", false), prefs.getInt("repeat", 0))
+    }.getOrNull()
+
+    fun saveQueue(queue: List<String>, source: List<String>) {
+        val text = JSONObject().put("queue", JSONArray(queue)).put("source", JSONArray(source)).toString()
+        val next = File(app.filesDir, "session.new")
+        next.writeText(text)
+        next.renameTo(File(app.filesDir, "session.json"))
+    }
+
+    fun savePlace(at: Int, position: Long, shuffle: Boolean, repeat: Int) {
+        prefs.edit().putInt("at", at).putLong("position", position).putBoolean("shuffle", shuffle).putInt("repeat", repeat).apply()
+    }
 
     suspend fun scan() {
         val found = withContext(Dispatchers.IO) {
@@ -125,7 +174,7 @@ object Library {
             val cols = arrayOf(
                 MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST,
                 MediaStore.Audio.Media.ALBUM, MediaStore.Audio.Media.TRACK, MediaStore.Audio.Media.DURATION,
-                MediaStore.Audio.Media.DATE_ADDED,
+                MediaStore.Audio.Media.DATE_ADDED, MediaStore.Audio.Media.RELATIVE_PATH, MediaStore.Audio.Media.DISPLAY_NAME,
             )
             runCatching {
                 app.contentResolver.query(
@@ -139,6 +188,7 @@ object Library {
                             Track(
                                 "local:$id", c.getString(1).orEmpty(), artist, c.getString(3).orEmpty(), c.getInt(4) % 1000,
                                 c.getLong(5), Uri.withAppendedPath(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "$id").toString(), c.getLong(6),
+                                discOf(c.getInt(4)), c.getString(7).orEmpty() + c.getString(8).orEmpty(),
                             ),
                         )
                     }
@@ -147,36 +197,59 @@ object Library {
             out
         }
         local = found
+        scanned = true
     }
 
     suspend fun connect() {
-        if (base.isEmpty()) return
+        if (base.isEmpty()) {
+            asked = true
+            return
+        }
         status = "connecting..."
         val at = base
         val pw = password
+        val (code, sent) = withContext(Dispatchers.IO) { Net.fetch("$at/api/library", pw) }
         val found = withContext(Dispatchers.IO) {
             runCatching {
-                val a = JSONArray(String(Net.get("$at/api/library", pw)!!))
+                val a = JSONArray(String(sent!!))
                 (0 until a.length()).map { i ->
                     val o = a.getJSONObject(i)
                     val id = o.getString("id")
                     Track(
                         "server:$id", o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("track_no"),
                         (o.optDouble("duration", 0.0) * 1000).toLong(), "$at/api/stream/$id",
+                        disc = o.optInt("disc_no").coerceAtLeast(1),
                     )
                 }
             }.getOrNull()
         }
         if (found == null) {
-            status = "could not reach the server (check the address and password)"
+            status = when (code) {
+                401 -> "wrong password"
+                429 -> "too many wrong passwords: wait half a minute and try again"
+                0 -> "could not reach the server (check the address, and that it is on)"
+                else -> "the server sent something unexpected"
+            }
         } else {
             remote = found
             status = "${found.size} songs on the server"
+            // (older servers have no playlists)
+            shared = withContext(Dispatchers.IO) {
+                runCatching {
+                    val a = JSONArray(String(Net.get("$at/api/playlists", pw)!!))
+                    (0 until a.length()).map { i ->
+                        val o = a.getJSONObject(i)
+                        Playlist("shared:$i", o.optString("name", "playlist"), strings(o.getJSONArray("songs")).map { "server:$it" }, null)
+                    }
+                }.getOrDefault(emptyList())
+            }
         }
+        asked = true
     }
 
     fun disconnect() {
         remote = emptyList()
+        shared = emptyList()
         status = "disconnected"
     }
 
@@ -226,6 +299,49 @@ object Library {
 
     fun newPlaylist(name: String, tracks: List<String> = emptyList()) =
         savePlaylists(playlists + Playlist(UUID.randomUUID().toString(), name.ifBlank { "playlist" }, tracks, null))
+
+    /** a playlist with the same name gets the songs it does not have yet, so a file can be imported again */
+    suspend fun importPlaylists(from: Uri): Imported? {
+        val songs = all
+        val (lists, hits) = withContext(Dispatchers.IO) {
+            runCatching {
+                val name = app.contentResolver.query(from, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+                val bytes = app.contentResolver.openInputStream(from)!!.use { i ->
+                    // (anything larger is no playlist)
+                    val out = java.io.ByteArrayOutputStream()
+                    val part = ByteArray(1 shl 16)
+                    while (out.size() < 32 shl 20) {
+                        val n = i.read(part)
+                        if (n < 0) break
+                        out.write(part, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                val lists = Lists.read(name ?: "playlist", bytes)
+                val finder = Lists.Finder(songs)
+                lists to lists.map { l -> l.entries.map { finder.find(it)?.id } }
+            }.getOrDefault(emptyList<ListFile>() to emptyList())
+        }
+        if (lists.isEmpty()) return null
+        var next = playlists
+        lists.forEachIndexed { i, l ->
+            val ids = hits[i].filterNotNull().distinct()
+            val old = next.firstOrNull { it.name == l.name }
+            next = if (old == null) {
+                next + Playlist(UUID.randomUUID().toString(), l.name.ifBlank { "playlist" }, ids, null)
+            } else {
+                next.map { if (it.id == old.id) it.copy(tracks = (it.tracks + ids).distinct()) else it }
+            }
+        }
+        savePlaylists(next)
+        val missing = lists.flatMapIndexed { i, l -> l.entries.filterIndexed { n, _ -> hits[i][n] == null }.map { it.label } }
+        val total = lists.sumOf { it.entries.size }
+        return Imported(lists.map { it.name }, total - missing.size, total, missing)
+    }
+
+    suspend fun exportPlaylist(name: String, songs: List<Track>, to: Uri): Boolean = withContext(Dispatchers.IO) {
+        runCatching { app.contentResolver.openOutputStream(to, "wt")!!.use { it.write(Lists.write(name, songs).toByteArray()) } }.isSuccess
+    }
 
     fun rename(id: String, name: String) {
         if (name.isNotBlank()) savePlaylists(playlists.map { if (it.id == id) it.copy(name = name.trim()) else it })

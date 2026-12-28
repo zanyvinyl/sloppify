@@ -29,6 +29,7 @@ struct SloppifyApp: App {
                         await library.ping()
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in player.remember() }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                     player.island()
                     Task { await library.ping() }

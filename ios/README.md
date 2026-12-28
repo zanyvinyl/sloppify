@@ -11,6 +11,10 @@ The .ipa is unsigned: install it with Sideloadly or AltStore, which sign it with
 
 On a Mac with Xcode: `brew install xcodegen && cd ios && xcodegen generate && open sloppify.xcodeproj`.
 
+## Playlists from Spotify and other players
+
+Export the playlist with [Exportify](https://exportify.net) or [TuneMyMusic](https://www.tunemymusic.com) as a `.csv`, then playlists → + → import a playlist file. `.m3u` and `.m3u8` files work too. The songs have to be on your phone or on your song server already: only the list is imported.
+
 ## Notes
 
 - iOS 17 or newer. Animated lock screen covers need iOS 26.

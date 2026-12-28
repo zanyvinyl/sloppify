@@ -105,7 +105,7 @@ enum SongSort: String, CaseIterable {
         case .original: return tracks
         case .title: return tracks.sorted { text($0.title, $1.title) }
         case .artist: return tracks.sorted { text($0.artist, $1.artist) }
-        case .album: return tracks.sorted { $0.album == $1.album ? $0.trackNo < $1.trackNo : text($0.album, $1.album) }
+        case .album: return tracks.sorted { $0.album == $1.album ? $0.comes(before: $1) : text($0.album, $1.album) }
         case .duration: return tracks.sorted { $0.duration < $1.duration }
         case .recent:
             let added = Dictionary(tracks.map { t -> (String, Date) in
@@ -126,6 +126,8 @@ struct TrackList: View {
     let title: String
     let tracks: [Track]
     var playlist: UUID? = nil
+    /// has a button to save it as a file (playlists always do)
+    var exports = false
 
     @State private var query = ""
     @State private var sort = SongSort.original
@@ -136,14 +138,13 @@ struct TrackList: View {
     @State private var renaming = false
     @State private var newName = ""
     @State private var deleting = false
+    @State private var ordering = false
 
     private var list: Playlist? { library.playlists.first { $0.id == playlist } }
     private var accent: Color { colour ?? theme.accent }
 
     private var visible: [Track] {
-        let found = query.isEmpty ? tracks : tracks.filter {
-            "\($0.title) \($0.artist) \($0.album)".localizedCaseInsensitiveContains(query)
-        }
+        let found = query.isEmpty ? tracks : tracks.filter { $0.matches(query) }
         return sort.apply(found)
     }
 
@@ -154,7 +155,12 @@ struct TrackList: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             ForEach(shown) { TrackRow(track: $0, list: shown, playlist: playlist) }
+                .onMove(perform: ordering ? { move(shown, $0, $1) } : nil)
         }
+        .environment(\.editMode, Binding.constant(ordering ? EditMode.active : EditMode.inactive))
+        // the order of a search or a sorted list is not the playlist's own
+        .onChange(of: query) { _, _ in ordering = false }
+        .onChange(of: sort) { _, _ in ordering = false }
         .listStyle(.plain)
         .navigationTitle(playlist == nil ? title : "")
         .navigationBarTitleDisplayMode(playlist == nil ? .automatic : .inline)
@@ -195,6 +201,14 @@ struct TrackList: View {
                 dismiss()
             }
         }
+    }
+
+    private func move(_ shown: [Track], _ from: IndexSet, _ to: Int) {
+        guard let playlist else { return }
+        var ids = shown.map(\.id)
+        ids.move(fromOffsets: from, toOffset: to)
+        library.reorder(playlist, ids)
+        Haptic.tap()
     }
 
     private func header(_ shown: [Track]) -> some View {
@@ -245,6 +259,10 @@ struct TrackList: View {
                     }
                 }
                 Spacer()
+                if playlist != nil && query.isEmpty && sort == .original && shown.count > 1 {
+                    small(ordering ? "done" : "reorder") { withAnimation { ordering.toggle() } }
+                }
+                if playlist != nil || exports { ExportButton(title: title, tracks: tracks) }
                 if playlist != nil {
                     // delete sits alone at the far end, away from the play buttons
                     Button { deleting = true } label: {

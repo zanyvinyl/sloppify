@@ -23,6 +23,13 @@ object Playing {
     private var lyricsJob: Job? = null
     private var shownLine = ""
 
+    /** writes happen one after the other, off the main thread */
+    private val disk = Dispatchers.IO.limitedParallelism(1)
+    private var saved: Pair<List<String>, List<String>>? = null
+    private var savedAt = 0L
+    private var restored = false
+    private var sleepJob: Job? = null
+
     var current by mutableStateOf<Track?>(null)
         private set
     var playing by mutableStateOf(false)
@@ -40,6 +47,16 @@ object Playing {
     var lyrics by mutableStateOf<Lyrics?>(null)
         private set
 
+    /** the system's side of the player is there */
+    var ready by mutableStateOf(false)
+        private set
+
+    /** when the music stops by itself, in milliseconds since 1970; 0 when it does not */
+    var sleepAt by mutableStateOf(0L)
+        private set
+    var sleepAfterSong by mutableStateOf(false)
+        private set
+
     fun connect(c: Context) {
         if (connecting) return
         connecting = true
@@ -54,8 +71,13 @@ object Playing {
                 controller = p
                 p.addListener(object : Player.Listener {
                     override fun onEvents(player: Player, events: Player.Events) = refresh()
+
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) cancelSleep()
+                    }
                 })
                 refresh()
+                ready = true
                 scope.launch {
                     while (isActive) {
                         tick()
@@ -70,9 +92,10 @@ object Playing {
         val p = controller ?: return
         playing = p.isPlaying
         repeatMode = p.repeatMode
-        duration = p.duration.coerceAtLeast(0)
         position = p.currentPosition
         val now = p.currentMediaItem?.let { known[it.mediaId] }
+        // (not known by the player before it has opened the song)
+        duration = if (p.duration > 0) p.duration else now?.duration ?: 0
         if (now?.id != current?.id) {
             current = now
             lyrics = null
@@ -82,11 +105,84 @@ object Playing {
             if (now != null && c != null) lyricsJob = scope.launch { lyrics = Lyrics.find(c, now) }
         }
         queue = (p.currentMediaItemIndex + 1 until p.mediaItemCount).mapNotNull { known[p.getMediaItemAt(it).mediaId] }
+        save(p)
+    }
+
+    private fun save(p: Player) {
+        if (p.mediaItemCount == 0) return
+        savedAt = System.currentTimeMillis()
+        Library.savePlace(p.currentMediaItemIndex, p.currentPosition, shuffle, p.repeatMode)
+        val now = (0 until p.mediaItemCount).map { p.getMediaItemAt(it).mediaId } to source.map { it.id }
+        if (now != saved) {
+            saved = now
+            scope.launch(disk) { runCatching { Library.saveQueue(now.first, now.second) } }
+        }
+    }
+
+    /**
+     * Puts the last queue back, without starting it. Songs of the server are only known once it has answered, so this
+     * waits for them unless `last` says that no more are coming.
+     */
+    fun restore(last: Boolean) {
+        val p = controller ?: return
+        if (restored) return
+        if (p.mediaItemCount > 0) {
+            restored = true
+            return
+        }
+        val s = Library.session()
+        if (s == null || s.queue.isEmpty()) {
+            restored = true
+            return
+        }
+        val songs = s.queue.map { Library.track(it) }
+        if (!last && songs.any { it == null }) return
+        restored = true
+        val here = songs.filterNotNull()
+        if (here.isEmpty()) return
+        val playing = songs.getOrNull(s.at)
+        shuffle = s.shuffle
+        source = s.source.mapNotNull { Library.track(it) }
+        p.repeatMode = s.repeat
+        val at = songs.take(s.at).count { it != null }.coerceAtMost(here.size - 1)
+        p.setMediaItems(here.map { item(it) }, at, if (playing == null) 0L else s.position)
+    }
+
+    /** stops the music in so many minutes, or at the end of this song when that is 0 */
+    fun sleep(minutes: Int) {
+        cancelSleep()
+        if (minutes == 0) {
+            sleepAfterSong = true
+            PlaybackService.stopAfterSong(true)
+            return
+        }
+        sleepAt = System.currentTimeMillis() + minutes * 60_000L
+        sleepJob = scope.launch {
+            // (looked at again and again, because a plain delay stands still while the phone sleeps)
+            while (System.currentTimeMillis() < sleepAt) delay(1000)
+            controller?.pause()
+            sleepAt = 0
+        }
+    }
+
+    fun cancelSleep() {
+        sleepJob?.cancel()
+        sleepAt = 0
+        sleepAfterSong = false
+        PlaybackService.stopAfterSong(false)
+    }
+
+    /** also after an error, or when the queue was only put back: the player has to open the song first then */
+    private fun start(p: Player) {
+        if (p.playbackState == Player.STATE_ENDED) p.seekTo(0, 0L)
+        if (p.playbackState == Player.STATE_IDLE) p.prepare()
+        p.play()
     }
 
     private fun tick() {
         val p = controller ?: return
         position = p.currentPosition
+        if (p.isPlaying && System.currentTimeMillis() - savedAt > 5000) save(p)
         val t = current ?: return
         val l = lyrics
         val i = l?.index(position) ?: -1
@@ -117,6 +213,7 @@ object Playing {
 
     fun play(t: Track, list: List<Track>) {
         val p = controller ?: return
+        restored = true
         source = list
         var order = list
         var start = list.indexOfFirst { it.id == t.id }.coerceAtLeast(0)
@@ -137,7 +234,7 @@ object Playing {
 
     fun toggle() {
         val p = controller ?: return
-        if (p.isPlaying) p.pause() else p.play()
+        if (p.isPlaying) p.pause() else start(p)
     }
 
     fun next() {
@@ -191,7 +288,7 @@ object Playing {
     fun jump(index: Int) {
         val p = controller ?: return
         p.seekTo(p.currentMediaItemIndex + 1 + index, 0L)
-        p.play()
+        start(p)
     }
 
     fun remove(index: Int) {

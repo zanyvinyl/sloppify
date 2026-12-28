@@ -15,21 +15,29 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,13 +62,16 @@ fun Cover(t: Track, modifier: Modifier, side: Int = 192) {
     }
 }
 
-/** the playlist's picture (a gif keeps moving), or its first letter */
+/** the playlist's picture (a gif keeps moving), the cover of its first song, or its first letter */
 @Composable
 fun PlaylistTile(p: Playlist, modifier: Modifier) {
     val context = LocalContext.current
     Box(modifier.clip(corner).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         val file = p.image
-        if (file == null) {
+        val first = p.tracks.firstNotNullOfOrNull { Library.track(it) }
+        if (file == null && first != null) {
+            Cover(first, Modifier.fillMaxSize(), 320)
+        } else if (file == null) {
             Text(p.name.take(1).uppercase(), style = MaterialTheme.typography.titleLarge)
         } else {
             key(file) {
@@ -170,14 +181,18 @@ private fun Heading(title: String, back: (() -> Unit)? = null) {
 
 @Composable
 fun LibraryScreen() {
-    var view by remember { mutableStateOf(0) }
-    var open by remember { mutableStateOf<String?>(null) }
+    var view by rememberSaveable { mutableStateOf(0) }
+    var open by rememberSaveable { mutableStateOf<String?>(null) }
+    // (out here, so going back from an album ends up where it was tapped)
+    val grid = rememberLazyGridState()
+    val rows = rememberLazyListState()
     val all = Library.all
+    val artists = remember(all) { artistsOf(all) }
     val name = open
     if (name != null) {
         BackHandler { open = null }
         val songs = remember(all, view, name) {
-            if (view == 1) all.filter { it.album == name }.sortedBy { it.trackNo } else all.filter { it.artist == name }
+            if (view == 1) all.filter { it.album == name }.sortedWith(compareBy({ it.disc }, { it.trackNo })) else artists[name].orEmpty()
         }
         SongList(songs) { Heading(name) { open = null } }
         return
@@ -193,14 +208,61 @@ fun LibraryScreen() {
             if (all.isEmpty()) {
                 Text("no music yet: allow access to your audio files, or connect to your song server in settings", Modifier.padding(20.dp))
             } else {
-                SongList(all)
+                val by = Library.sort
+                val songs = remember(all, by) { sorted(all, by) }
+                SongList(songs) { SortMenu() }
+            }
+        } else if (view == 1) {
+            val albums = remember(all) {
+                all.filter { it.album.isNotEmpty() }.groupBy { it.album }.toList().sortedBy { it.first.lowercase() }
+            }
+            LazyVerticalGrid(
+                GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), state = grid, contentPadding = PaddingValues(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                items(albums, key = { it.first }) { (album, songs) ->
+                    Column(Modifier.clip(corner).clickable { open = album }) {
+                        Cover(songs[0], Modifier.fillMaxWidth().aspectRatio(1f), 384)
+                        Text(album, Modifier.padding(top = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val who = songs.map { it.artist }.distinct().singleOrNull() ?: "${songs[0].artist} and others"
+                        Text(who, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         } else {
-            val names = remember(all, view) {
-                all.map { if (view == 1) it.album else it.artist }.filter { it.isNotEmpty() }.distinct().sortedBy { it.lowercase() }
+            val names = remember(artists) { artists.toList().sortedBy { it.first.lowercase() } }
+            LazyColumn(Modifier.fillMaxSize(), state = rows) {
+                items(names, key = { it.first }) { (artist, songs) ->
+                    Row(Modifier.fillMaxWidth().clickable { open = artist }.padding(horizontal = 14.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Cover(songs[0], Modifier.size(46.dp).clip(CircleShape))
+                        Column(Modifier.padding(start = 12.dp)) {
+                            Text(artist, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(count(songs.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
             }
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(names, key = { it }) { n -> MenuItem(n) { open = n } }
+        }
+    }
+}
+
+private fun count(n: Int) = if (n == 1) "1 song" else "$n songs"
+
+private fun sorted(all: List<Track>, by: String): List<Track> = when (by) {
+    "artist" -> all.sortedWith(compareBy({ it.artist.lowercase() }, { it.album.lowercase() }, { it.disc }, { it.trackNo }))
+    "album" -> all.sortedWith(compareBy({ it.album.isEmpty() }, { it.album.lowercase() }, { it.disc }, { it.trackNo }))
+    "newest" -> all.sortedByDescending { it.added }
+    else -> all.sortedBy { it.title.lowercase() }
+}
+
+@Composable
+private fun SortMenu() {
+    var open by remember { mutableStateOf(false) }
+    Box(Modifier.padding(horizontal = 6.dp)) {
+        TextButton(onClick = { open = true }) { Text("sort: ${Library.sort}") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (by in listOf("title", "artist", "album", "newest")) {
+                DropdownMenuItem(text = { Text(by) }, onClick = { Library.sortBy(by); open = false })
             }
         }
     }
@@ -208,7 +270,7 @@ fun LibraryScreen() {
 
 @Composable
 fun SearchScreen() {
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     Column {
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(14.dp), placeholder = { Text("search all songs") }, singleLine = true)
         val all = Library.all
@@ -237,12 +299,31 @@ private fun NameDialog(start: String, done: (String) -> Unit, close: () -> Unit)
 
 @Composable
 fun PlaylistsScreen() {
-    var open by remember { mutableStateOf<String?>(null) }
+    var open by rememberSaveable { mutableStateOf<String?>(null) }
     var naming by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
+    var imported by remember { mutableStateOf<Imported?>(null) }
+    var note by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            reading = true
+            note = ""
+            imported = Library.importPlaylists(uri)
+            if (imported == null) note = "there are no songs in that file (it has to be a .m3u, .m3u8 or .csv)"
+            reading = false
+        }
+    }
     val id = open
     if (id == "liked") {
         BackHandler { open = null }
-        SongList(Library.liked.mapNotNull { Library.track(it) }) { Heading("liked") { open = null } }
+        val songs = Library.liked.mapNotNull { Library.track(it) }
+        SongList(songs) {
+            Column {
+                Heading("liked") { open = null }
+                ExportButton("liked", songs)
+            }
+        }
         return
     }
     val p = Library.playlists.firstOrNull { it.id == id }
@@ -251,25 +332,81 @@ fun PlaylistsScreen() {
         PlaylistScreen(p) { open = null }
         return
     }
+    val theirs = Library.shared.firstOrNull { it.id == id }
+    if (theirs != null) {
+        BackHandler { open = null }
+        SongList(theirs.tracks.mapNotNull { Library.track(it) }) {
+            Column {
+                Heading(theirs.name) { open = null }
+                TextButton(onClick = { Library.newPlaylist(theirs.name, theirs.tracks); open = null }, Modifier.padding(horizontal = 6.dp)) { Text("copy to my playlists") }
+            }
+        }
+        return
+    }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { Heading("playlists") }
+                TextButton(onClick = { pick.launch(arrayOf("*/*")) }, enabled = !reading) { Text(if (reading) "reading..." else "import") }
                 IconButton(onClick = { naming = true }) { Icon(Icons.Filled.Add, "new playlist") }
             }
         }
+        if (note.isNotEmpty()) item { Text(note, Modifier.padding(horizontal = 24.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { MenuItem("liked (${Library.liked.size})") { open = "liked" } }
-        items(Library.playlists, key = { it.id }) { list ->
-            Row(Modifier.fillMaxWidth().clickable { open = list.id }.padding(horizontal = 14.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                PlaylistTile(list, Modifier.size(52.dp))
-                Column(Modifier.padding(start = 12.dp)) {
-                    Text(list.name)
-                    Text("${list.tracks.size} songs", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
+        items(Library.playlists, key = { it.id }) { PlaylistRow(it) { open = it.id } }
+        if (Library.shared.isNotEmpty()) {
+            item { Text("on the server", Modifier.padding(horizontal = 24.dp, vertical = 10.dp), style = MaterialTheme.typography.titleMedium) }
+            items(Library.shared, key = { it.id }) { PlaylistRow(it) { open = it.id } }
         }
     }
+    imported?.let { ImportedDialog(it) { imported = null } }
     if (naming) NameDialog("", { Library.newPlaylist(it) }) { naming = false }
+}
+
+@Composable
+private fun PlaylistRow(list: Playlist, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = open).padding(horizontal = 14.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        PlaylistTile(list, Modifier.size(52.dp))
+        Column(Modifier.padding(start = 12.dp)) {
+            Text(list.name)
+            Text(count(list.tracks.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** what was found of an imported playlist, and what was not */
+@Composable
+private fun ImportedDialog(done: Imported, close: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("playlist imported") },
+        text = {
+            LazyColumn {
+                item { Text("${done.names.joinToString(", ")}: ${done.found} of ${count(done.total)} found in your library.") }
+                if (done.missing.isNotEmpty()) {
+                    item { Text("not found:", Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    items(done.missing) { Text(it, Modifier.padding(vertical = 2.dp)) }
+                    item { Text("add those songs, then import the file again to fill the gaps.", Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("close") } },
+        dismissButton = {
+            if (done.missing.isNotEmpty()) TextButton(onClick = { clipboard.setText(AnnotatedString(done.missing.joinToString("\n"))) }) { Text("copy the list") }
+        },
+    )
+}
+
+@Composable
+private fun ExportButton(name: String, songs: List<Track>) {
+    val scope = rememberCoroutineScope()
+    var label by remember { mutableStateOf("export...") }
+    // (a general type, or Android adds an extension of its own)
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) scope.launch { label = if (Library.exportPlaylist(name, songs, uri)) "exported" else "could not save it" }
+    }
+    TextButton(onClick = { save.launch(name.replace(Regex("[/\\\\:*?\"<>|]"), "_") + ".m3u8") }) { Text(label) }
 }
 
 @Composable
@@ -285,9 +422,10 @@ private fun PlaylistScreen(p: Playlist, back: () -> Unit) {
             Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 PlaylistTile(p, Modifier.size(112.dp).clickable { choose() })
                 Column(Modifier.padding(start = 12.dp)) {
-                    Text("playlist · ${songs.size} songs", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("playlist · ${count(songs.size)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton(onClick = { choose() }) { Text("set image...") }
                     if (p.image != null) TextButton(onClick = { Library.setImage(p.id, null) }) { Text("remove image") }
+                    ExportButton(p.name, songs)
                     Row {
                         IconButton(onClick = { renaming = true }) { Icon(Icons.Filled.Edit, "rename") }
                         IconButton(onClick = { deleting = true }) { Icon(Icons.Filled.Delete, "delete playlist") }

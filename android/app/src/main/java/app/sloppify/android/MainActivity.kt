@@ -17,6 +17,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -71,7 +73,9 @@ private val tabs: List<Pair<String, ImageVector>> = listOf(
 
 @Composable
 fun Sloppify() {
-    var tab by remember { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableStateOf(0) }
+    // what was open in a tab, and how far down, is still there when coming back to it
+    val kept = rememberSaveableStateHolder()
     var full by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -81,16 +85,20 @@ fun Sloppify() {
         ask.launch(wanted)
         Library.connect()
     }
+    val all = Library.scanned && Library.asked
+    LaunchedEffect(Playing.ready, Library.scanned, all) { if (Playing.ready && Library.scanned) Playing.restore(all) }
     SloppifyTheme {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().statusBarsPadding()) {
                     Box(Modifier.weight(1f)) {
-                        when (tab) {
-                            0 -> LibraryScreen()
-                            1 -> SearchScreen()
-                            2 -> PlaylistsScreen()
-                            else -> SettingsScreen()
+                        kept.SaveableStateProvider(tab) {
+                            when (tab) {
+                                0 -> LibraryScreen()
+                                1 -> SearchScreen()
+                                2 -> PlaylistsScreen()
+                                else -> SettingsScreen()
+                            }
                         }
                     }
                     Mini { full = true }
