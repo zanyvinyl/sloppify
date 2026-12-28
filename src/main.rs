@@ -21,6 +21,7 @@ mod lyrics;
 mod media;
 mod output;
 mod playlists;
+mod pulse;
 mod queue;
 mod sys;
 mod theme;

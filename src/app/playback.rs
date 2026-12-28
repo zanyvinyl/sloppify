@@ -268,7 +268,7 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let list = crate::output::devices();
-            run(&tx, &ctx, move |a| a.devices = list);
+            run(&tx, &ctx, move |a| a.devices = Some(list));
         });
     }
 

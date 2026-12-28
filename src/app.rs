@@ -233,6 +233,10 @@ pub struct ProfileData {
     pub loading: bool,
     pub error: String,
     pub loaded_for: String,
+    /// part of it comes from the public page, which has no play counts and no periods
+    pub public: bool,
+    /// the recent songs are the ones played in this app
+    pub recent_here: bool,
 }
 
 pub enum Act {
@@ -326,8 +330,8 @@ pub struct App {
 
     pub queue: Queue,
     pub player: Option<Engine>,
-    /// the sound devices, once the list was opened
-    pub devices: Vec<String>,
+    /// the sound devices (the name to choose one by, the name to show), once the settings were opened
+    pub devices: Option<Vec<(String, String)>>,
     pub paused: bool,
     pub last_tick: Instant,
     pub played: f32,
@@ -427,6 +431,9 @@ pub struct App {
     /// dividers panels register while drawing so stickers can snap to them (vertical?, position)
     pub extra_dividers: Vec<(bool, f32)>,
     pub dance_beats: u32,
+    /// the clock of the elements that turn by themselves: it stands still with the music
+    pub element_clock: f64,
+    pub element_seen: f64,
     pub dance_pulse: f32,
     pub dance_level: f32,
     /// smoothed strength of bass / vocals / treble (0..1) and the peaks they are measured against
@@ -680,7 +687,7 @@ impl App {
             sel_anchor: None,
             queue,
             player,
-            devices: vec![],
+            devices: None,
             paused: true,
             last_tick: Instant::now(),
             played: 0.0,
@@ -761,6 +768,8 @@ impl App {
             snap_guides: vec![],
             extra_dividers: vec![],
             dance_beats: 0,
+            element_clock: 0.0,
+            element_seen: 0.0,
             dance_pulse: 0.0,
             dance_level: 0.0,
             dance_bands: [0.0; 3],
@@ -961,6 +970,12 @@ impl App {
                 *w *= (-dt * 9.0).exp();
             }
         }
+    }
+
+    /// the elements are still sinking back to rest after the music stopped
+    pub fn is_settling(&self) -> bool {
+        const REST: f32 = 0.004;
+        self.dance_level > REST || self.audio.bands.iter().chain(self.audio.wave.iter()).any(|v| v.abs() > REST)
     }
 
     pub fn say(&mut self, s: impl Into<String>) {
@@ -1488,7 +1503,7 @@ impl App {
     pub fn fetch_profile(&mut self) {
         let user = self.settings.lastfm_user.clone();
         let key = self.settings.lastfm_key.trim().to_string();
-        if user.is_empty() || key.is_empty() {
+        if user.is_empty() {
             return;
         }
         self.prof.loading = true;
@@ -1501,24 +1516,48 @@ impl App {
             let ta = lastfm::top(&key, &user, "artists", &period);
             let tt = lastfm::top(&key, &user, "tracks", &period);
             let tl = lastfm::top(&key, &user, "albums", &period);
+            // last.fm wants a Pro subscription for some of these now. The public page has the rest for everybody.
+            let public = info.is_err() || ta.is_err() || tt.is_err() || tl.is_err();
+            let (mut page, mut why) = (crate::lfmweb::UserPage::default(), None);
+            if public {
+                match crate::lfmweb::user_page(&user) {
+                    Ok(p) => page = p,
+                    Err(e) => why = Some(e),
+                }
+            }
             run(&tx, &ctx, move |a| {
                 a.prof.loading = false;
                 a.prof.loaded_for = user;
-                match info {
-                    Ok(i) => a.prof.info = Some(i),
-                    Err(e) => a.prof.error = e,
+                a.prof.public = ta.is_err() || tt.is_err() || tl.is_err();
+                a.prof.error = why.unwrap_or_default();
+                if let Some(i) = info.ok().or(page.info) {
+                    a.prof.info = Some(i);
                 }
-                if let Ok((r, pages, total)) = recent {
-                    a.prof.recent = r;
-                    a.prof.recent_page = 1;
-                    a.prof.recent_pages = pages;
-                    a.prof.recent_total = total;
-                }
-                a.prof.top_artists = ta.unwrap_or_default();
-                a.prof.top_tracks = tt.unwrap_or_default();
-                a.prof.top_albums = tl.unwrap_or_default();
+                // (visitors do not get to see the latest songs, but the app knows what it played itself)
+                a.prof.recent_here = recent.is_err();
+                let (r, pages, total) = recent.unwrap_or_else(|_| (a.played_here(50), 1, 0));
+                a.prof.recent = r;
+                a.prof.recent_page = 1;
+                a.prof.recent_pages = pages;
+                a.prof.recent_total = total;
+                a.prof.top_artists = ta.unwrap_or(page.artists);
+                a.prof.top_tracks = tt.unwrap_or(page.tracks);
+                a.prof.top_albums = tl.unwrap_or(page.albums);
             });
         });
+    }
+
+    /// the songs this app played last
+    fn played_here(&self, most: usize) -> Vec<Recent> {
+        let mut list: Vec<(&Song, u64)> = self.library.iter().filter_map(|t| Some((t, self.plays.get(&t.path)?.last))).filter(|(_, last)| *last > 0).collect();
+        list.sort_by_key(|(_, last)| std::cmp::Reverse(*last));
+        list.truncate(most);
+        list.into_iter()
+            .map(|(t, last)| {
+                let (artist, title, album) = self.meta(t);
+                Recent { artist, title, album, ts: last as i64, now: false }
+            })
+            .collect()
     }
 
     pub fn fetch_more_recent(&mut self) {
@@ -1547,11 +1586,12 @@ impl App {
             if !self.settings.avatar_path.is_empty() {
                 art_request(&mut self.art_pending, &self.art_tx, "avatar", ArtSrc::Image(self.settings.avatar_path.clone()));
             }
-        } else if self.logged_in() || (!self.settings.lastfm_user.is_empty() && !self.settings.lastfm_key.is_empty()) {
+        } else if !self.settings.lastfm_user.is_empty() {
             let (user, key) = (self.settings.lastfm_user.clone(), self.settings.lastfm_key.trim().to_string());
             let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
             std::thread::spawn(move || {
-                if let Ok(info) = lastfm::user_info(&key, &user) {
+                let info = lastfm::user_info(&key, &user).ok().or_else(|| crate::lfmweb::user_page(&user).ok()?.info);
+                if let Some(info) = info {
                     if !info.image.is_empty() {
                         run(&tx, &ctx, move |a| {
                             art_request(&mut a.art_pending, &a.art_tx, "avatar", ArtSrc::Url(info.image));
@@ -1695,7 +1735,7 @@ impl App {
         self.tick();
         self.autosave();
         // the end of a song has to be noticed right away; with nothing playing there is only the odd message
-        Duration::from_millis(if self.paused { 50 } else { 20 })
+        Duration::from_millis(if self.paused && !self.is_settling() { 50 } else { 20 })
     }
 
     /// Lets go of pictures that were not drawn for a while (another profile's stickers, a closed page, ...).

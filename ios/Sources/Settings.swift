@@ -5,10 +5,13 @@ import UniformTypeIdentifiers
 struct ProfileView: View {
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var lastfm: LastFM
+    @EnvironmentObject var library: Library
     @State private var info: ProfileInfo?
     @State private var tab = LastFM.Tab.recent
     @State private var items: [ChartItem] = []
     @State private var loading = false
+    /// where the list comes from, if it is not all that last.fm knows
+    @State private var note = ""
 
     var body: some View {
         List {
@@ -35,7 +38,10 @@ struct ProfileView: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
                 } else if items.isEmpty {
-                    Text("nothing to show (the profile may be private)").foregroundStyle(theme.muted).listRowBackground(Color.clear)
+                    Text(tab == .recent ? "nothing played yet" : "nothing to show (the profile may be private)").foregroundStyle(theme.muted).listRowBackground(Color.clear)
+                }
+                if !loading, !items.isEmpty, !note.isEmpty {
+                    Text(note).font(theme.font(12)).foregroundStyle(theme.muted).listRowBackground(Color.clear)
                 }
                 ForEach(items) { e in
                     HStack(spacing: 12) {
@@ -64,7 +70,13 @@ struct ProfileView: View {
         if info == nil || info?.name.lowercased() != lastfm.user.lowercased() { info = await lastfm.profile() }
         let found = await lastfm.chart(tab)
         if !Task.isCancelled {
-            items = found
+            if found.open && tab == .recent {
+                items = library.lastPlayed.map { ChartItem(name: $0.track.title, sub: $0.track.artist, detail: $0.at.formatted(date: .abbreviated, time: .shortened)) }
+                note = "last.fm did not send your latest songs, so these are the ones played in this app"
+            } else {
+                items = found.items
+                note = found.open ? "from your public last.fm page: the favourites of all time, without play counts" : ""
+            }
             loading = false
         }
     }

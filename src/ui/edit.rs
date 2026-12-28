@@ -157,6 +157,14 @@ impl App {
         let stickers: Vec<Sticker> = self.stickers().iter().filter(|s| s.front == front).cloned().collect();
         let playing = !self.paused && self.queue.current.is_some();
         let mut dancing = false;
+        // (this runs twice in a frame, for the ones behind and the ones in front)
+        if t != self.element_seen {
+            if playing {
+                self.element_clock += (t - self.element_seen).clamp(0.0, 0.1);
+            }
+            self.element_seen = t;
+        }
+        let clock = self.element_clock;
         let stickers: Vec<Sticker> = stickers.into_iter().map(|s| self.eff_sticker(s)).collect();
         for s in stickers {
             let is_img = s.kind == "image";
@@ -168,7 +176,7 @@ impl App {
                 };
                 (vec2(w as f32, h as f32) * s.scale.max(0.05) * fscale, Some(tid))
             } else {
-                if playing {
+                if playing || self.is_settling() || self.wsmooth.get(&s.id).is_some_and(|v| v.iter().any(|v| *v > 0.004)) {
                     dancing = true;
                 }
                 (vec2(s.w, s.h) * s.scale.max(0.05) * fscale, None)
@@ -193,7 +201,6 @@ impl App {
             };
             let st = self.springs.entry(s.id).or_insert((0.0, 0.0));
             if s.dance != 0 {
-                dancing = true;
                 let k = 240.0_f32;
                 let zeta = (1.0 - 0.9 * s.dance_bounce.clamp(0.0, 1.0)).max(0.08);
                 let damp = 2.0 * zeta * k.sqrt();
@@ -204,6 +211,8 @@ impl App {
                     st.1 += acc * step;
                     st.0 += st.1 * step;
                 }
+                // after a pause it still swings back to its own shape
+                dancing |= playing || st.0.abs() > 0.002 || st.1.abs() > 0.02;
             } else {
                 *st = (0.0, 0.0);
             }
@@ -267,11 +276,11 @@ impl App {
                     let g = s.glow.clone();
                     self.glow_rect(painter, rect, rounding, &g);
                 }
-                let r = self.draw_widget(painter, &s, base, pivot, sx, sy, t);
+                let r = self.draw_widget(painter, &s, base, pivot, sx, sy, clock);
                 self.sticker_rects.push((s.id, r));
             }
         }
-        if dancing && playing {
+        if dancing {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }

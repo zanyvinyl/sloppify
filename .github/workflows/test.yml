@@ -38,3 +38,14 @@ jobs:
             target
           key: test-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --locked
+      # two pretend devices on a real sound server: does the sound go to the one that was chosen?
+      - name: Switch between sound devices
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils libasound2-plugins
+          printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=one sink_properties=device.description=One
+          pactl load-module module-null-sink sink_name=two sink_properties=device.description=Two
+          pactl list short sinks
+          cargo test --locked real_devices -- --ignored --nocapture

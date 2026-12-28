@@ -71,6 +71,11 @@ final class Library: ObservableObject {
     }
     var liked: [Track] { all.filter { stat($0.id).liked } }
     var mostPlayed: [Track] { all.filter { stat($0.id).plays > 0 }.sorted { stat($0.id).plays > stat($1.id).plays } }
+    /// the songs this app played last
+    var lastPlayed: [(track: Track, at: Date)] {
+        let played = all.compactMap { t in stat(t.id).last.map { (track: t, at: $0) } }
+        return Array(played.sorted { $0.at > $1.at }.prefix(50))
+    }
     @Published var busy = false
     /// the server answered the last time it was asked
     @Published var online = false { didSet { if online != oldValue { forgetLists() } } }

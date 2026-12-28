@@ -46,7 +46,8 @@ final class LastFM: ObservableObject {
         return p
     }
 
-    private func call(_ p: [String: String], post: Bool = false) async -> [String: Any]? {
+    /// (quiet: for what the public page has as well, so a refusal is nothing the user has to know about)
+    private func call(_ p: [String: String], post: Bool = false, quiet: Bool = false) async -> [String: Any]? {
         var r: URLRequest
         if post {
             r = URLRequest(url: URL(string: Self.api)!)
@@ -60,11 +61,11 @@ final class LastFM: ObservableObject {
         }
         guard let (d, _) = try? await URLSession.shared.data(for: r),
               let v = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
-            message = "no connection to last.fm"
+            if !quiet { message = "no connection to last.fm" }
             return nil
         }
         if v["error"] != nil {
-            message = v["message"] as? String ?? "last.fm error"
+            if !quiet { message = v["message"] as? String ?? "last.fm error" }
             return nil
         }
         return v
@@ -124,24 +125,36 @@ final class LastFM: ObservableObject {
 
     enum Tab: String, CaseIterable { case recent, artists, tracks, albums }
 
-    /// with an api key that works, the api; otherwise the public website
+    /// the user's public page. Every tab reads it, so it is kept for a minute.
+    private var page: (user: String, html: String, at: Date)?
+
+    private func publicPage() async -> String? {
+        let name = user
+        if let p = page, p.user == name, Date().timeIntervalSince(p.at) < 60 { return p.html }
+        guard let html = await LastFMWeb.userPage(name) else { return nil }
+        page = (user: name, html: html, at: Date())
+        return html
+    }
+
+    /// The api if it answers. last.fm wants a Pro subscription for some of it now, so otherwise the public website.
     func profile() async -> ProfileInfo? {
-        if !key.isEmpty, let v = await call(["method": "user.getInfo", "user": user, "api_key": key, "format": "json"]), let u = v["user"] as? [String: Any] {
+        if !key.isEmpty, let v = await call(["method": "user.getInfo", "user": user, "api_key": key, "format": "json"], quiet: true), let u = v["user"] as? [String: Any] {
             let reg = (u["registered"] as? [String: Any])?["unixtime"] as? String
             let since = reg.flatMap(Double.init).map { Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .omitted) } ?? ""
             let image = (u["image"] as? [[String: Any]])?.last?["#text"] as? String
             return ProfileInfo(name: u["name"] as? String ?? user, scrobbles: u["playcount"] as? String ?? "", since: since, avatar: image.flatMap(URL.init(string:)))
         }
-        return await LastFMWeb.profile(user)
+        return await publicPage().map { LastFMWeb.profile($0, user) }
     }
 
-    func chart(_ tab: Tab) async -> [ChartItem] {
+    /// `open`: from the public page, which has only a few favourites of all time and no recent songs
+    func chart(_ tab: Tab) async -> (items: [ChartItem], open: Bool) {
         if !key.isEmpty {
             let method = tab == .recent ? "user.getRecentTracks" : "user.getTop\(tab.rawValue.capitalized)"
-            if let v = await call(["method": method, "user": user, "api_key": key, "limit": "50", "format": "json"]) {
+            if let v = await call(["method": method, "user": user, "api_key": key, "limit": "50", "format": "json"], quiet: true) {
                 let outer = v[tab == .recent ? "recenttracks" : "top\(tab.rawValue)"] as? [String: Any]
                 let list = outer?[tab == .recent ? "track" : String(tab.rawValue.dropLast())] as? [[String: Any]] ?? []
-                return list.map { e in
+                let items = list.map { e in
                     let artist = e["artist"] as? [String: Any]
                     let now = (e["@attr"] as? [String: Any])?["nowplaying"] != nil
                     let plays = e["playcount"] as? String
@@ -150,9 +163,11 @@ final class LastFM: ObservableObject {
                     return ChartItem(name: e["name"] as? String ?? "", sub: artist?["name"] as? String ?? artist?["#text"] as? String ?? "",
                                      detail: now ? "now playing" : plays.map { "\($0) plays" } ?? when ?? "", image: image.flatMap(URL.init(string:)))
                 }
+                return (items, false)
             }
         }
-        return await LastFMWeb.chart(user, tab)
+        if tab == .recent { return ([], true) }
+        return (await publicPage().map { LastFMWeb.chart($0, tab) } ?? [], true)
     }
 }
 
@@ -204,20 +219,28 @@ enum LastFMWeb {
         return rows(html)
     }
 
-    static func profile(_ user: String) async -> ProfileInfo? {
-        guard let html = await page("/user/\(enc(user))") else { return nil }
+    static func userPage(_ user: String) async -> String? { await page("/user/\(enc(user))") }
+
+    static func profile(_ html: String, _ user: String) -> ProfileInfo {
         var p = ProfileInfo(name: user)
-        p.scrobbles = first(html, "header-metadata-title\">\\s*Scrobbles\\s*</h4>.*?<a[^>]*>\\s*([0-9,]+)") ?? ""
+        p.scrobbles = first(html, "header-metadata-title\">\\s*Scrobbles\\s*</h4>.*?<(?:a|p)\\b[^>]*>\\s*([0-9,]+)") ?? ""
         p.since = first(html, "scrobbling since\\s+([^<]+)<") ?? ""
         p.avatar = first(html, "class=\"header-avatar[^\"]*\".*?<img[^>]*src=\"([^\"]+)\"").flatMap(URL.init(string:))
             ?? first(html, "property=\"og:image\"\\s+content=\"([^\"]+)\"").flatMap(URL.init(string:))
         return p
     }
 
-    static func chart(_ user: String, _ tab: LastFM.Tab) async -> [ChartItem] {
-        let path = tab == .recent ? "/user/\(enc(user))/library" : "/user/\(enc(user))/library/\(tab.rawValue)?date_preset=ALL"
-        guard let html = await page(path) else { return [] }
-        return rows(html)
+    /// one of the "top" parts of a user's page (the longer lists behind them are only for browsers now)
+    static func chart(_ html: String, _ tab: LastFM.Tab) -> [ChartItem] {
+        guard let start = html.range(of: "id=\"top-\(tab.rawValue)\"") else { return [] }
+        let part = html[start.upperBound...].components(separatedBy: "</section>")[0]
+        if tab == .tracks { return rows(part) }
+        return part.components(separatedBy: "<li").dropFirst().compactMap { item in
+            guard let name = first(item, "grid-items-item-main-text.*?<a[^>]*>([^<]+)</a>") else { return nil }
+            let artist = tab == .albums ? first(item, "grid-items-item-aux-text.*?<a[^>]*>([^<]+)</a>") ?? "" : ""
+            let image = first(item, "<img[^>]*src=\"([^\"]+)\"").flatMap { isStar($0) ? nil : URL(string: $0) }
+            return ChartItem(name: name, sub: artist, image: image)
+        }
     }
 
     private static func rows(_ html: String) -> [ChartItem] {

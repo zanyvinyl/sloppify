@@ -31,7 +31,7 @@ impl App {
         let accent = self.accent_c();
         ui.label(RichText::new("profile").heading().strong());
         ui.add_space(8.0);
-        if self.settings.lastfm_user.is_empty() || self.settings.lastfm_key.trim().is_empty() {
+        if self.settings.lastfm_user.is_empty() {
             ui.label(RichText::new("connect last.fm in settings to see your listening history and stats here").color(muted));
             if ui.button("open settings").clicked() {
                 self.view = crate::app::View::Settings;
@@ -60,9 +60,9 @@ impl App {
                     }
                     ui.label(
                         RichText::new(format!(
-                            "{} scrobbles · member since {}{}",
+                            "{} scrobbles{}{}",
                             i.playcount,
-                            ymd(i.registered),
+                            if i.registered > 0 { format!(" · member since {}", ymd(i.registered)) } else { String::new() },
                             if i.country.is_empty() { String::new() } else { format!(" · {}", i.country) }
                         ))
                         .color(muted),
@@ -91,7 +91,7 @@ impl App {
                     self.prof_tab = i as u8;
                 }
             }
-            if self.prof_tab > 0 {
+            if self.prof_tab > 0 && !self.prof.public {
                 ui.separator();
                 let before = self.prof_period.clone();
                 egui::ComboBox::from_id_salt("period")
@@ -107,6 +107,14 @@ impl App {
             }
         });
         ui.separator();
+        let note = match self.prof_tab {
+            0 if self.prof.recent_here => "last.fm did not send your latest songs, so these are the ones played in this app",
+            1.. if self.prof.public => "from your public last.fm page: the favourites of all time, without play counts",
+            _ => "",
+        };
+        if !note.is_empty() && !self.prof.loading {
+            ui.label(RichText::new(note).small().color(muted));
+        }
 
         match self.prof_tab {
             0 => {
@@ -152,6 +160,10 @@ impl App {
                                     ui.label(RichText::new(&t.sub).small().color(muted));
                                 }
                             });
+                            // (0: not known)
+                            if t.plays == 0 {
+                                return;
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(format!("{} plays", t.plays)).small().color(muted));
                                 ui.add(egui::ProgressBar::new(t.plays as f32 / max).desired_width(120.0).fill(accent));

@@ -2,7 +2,7 @@
 //! album.getInfo) need a paid key, so matching and covers fall back to reading the website.
 //! Scrobbling and now-playing still use the API. Everything here is best effort: the markup can
 //! change, so each piece is parsed from several places and a failure just means "no match".
-use crate::lastfm::{norm, real_cover, Match};
+use crate::lastfm::{norm, real_cover, Match, Top, UserInfo};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -279,9 +279,117 @@ pub fn album_cover(artist: &str, album: &str) -> Option<String> {
     page_cover(&html)
 }
 
+/// what everybody can see of a user: the totals and the first few favourites of all time
+#[derive(Default)]
+pub struct UserPage {
+    pub info: Option<UserInfo>,
+    pub artists: Vec<Top>,
+    pub tracks: Vec<Top>,
+    pub albums: Vec<Top>,
+}
+
+pub fn user_page(user: &str) -> Result<UserPage, String> {
+    let (url, html) = fetch(&format!("https://www.last.fm/user/{}", enc(user)))?;
+    let mut page = parse_user(&html, user).ok_or("the page was loaded but no profile was found on it (last.fm may have changed its pages)")?;
+    if let Some(i) = page.info.as_mut() {
+        i.url = url;
+    }
+    Ok(page)
+}
+
+/// the text of the first element after `mark` that has any
+fn text_after(html: &str, mark: &str) -> Option<String> {
+    let rest = &html[html.find(mark)? + mark.len()..];
+    let rest = &rest[rest.find('>')? + 1..];
+    rest.split('<').map(|p| p.rsplit('>').next().unwrap_or("").trim()).find(|t| !t.is_empty()).map(unescape)
+}
+
+/// "20 Nov 2002" in seconds since 1970
+fn date(s: &str) -> Option<i64> {
+    let mut parts = s.split_whitespace();
+    let d: i64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?.get(..3)?.to_lowercase();
+    let m = "janfebmaraprmayjunjulaugsepoctnovdec".find(&month).filter(|i| i % 3 == 0)? as i64 / 3 + 1;
+    let y: i64 = parts.next()?.parse().ok()?;
+    // the year starts in March, so that the leap day is its last
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    Some((y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + d - 1 - 719468) * 86400)
+}
+
+fn parse_user(html: &str, user: &str) -> Option<UserPage> {
+    let name = text_after(html, "class=\"header-title\"")?;
+    let section = |id: &str| {
+        let s = &html[html.find(&format!("id=\"{id}\"")).unwrap_or(html.len())..];
+        &s[..s.find("</section>").unwrap_or(s.len())]
+    };
+    let grid = |id: &str| -> Vec<Vec<String>> {
+        section(id).split("grid-items-item-main-text").skip(1).filter_map(|b| music_path(&attr(b, "href")?)).collect()
+    };
+    let top = |name: String, sub: String| Top { name, sub, plays: 0 };
+    let total = html.find("header-metadata-title").and_then(|i| text_after(&html[i..], "header-metadata-display"));
+    let since = html.split("scrobbling since").nth(1).and_then(|s| s.split('<').next());
+    let info = UserInfo {
+        name: if norm(&name) == norm(user) { name } else { user.to_string() },
+        realname: text_after(html, "header-title-display-name").unwrap_or_default(),
+        country: String::new(),
+        url: String::new(),
+        image: html.find("class=\"header-avatar\"").and_then(|i| attr(&html[i..], "src")).filter(|u| u.starts_with("http")).unwrap_or_default(),
+        playcount: total.map(|t| t.chars().filter(char::is_ascii_digit).collect::<String>()).and_then(|t| t.parse().ok()).unwrap_or(0),
+        registered: since.and_then(date).unwrap_or(0),
+    };
+    Some(UserPage {
+        info: Some(info),
+        artists: grid("top-artists").into_iter().filter_map(|p| Some(top(p.into_iter().next()?, String::new()))).collect(),
+        albums: grid("top-albums").into_iter().filter(|p| p.len() > 1).map(|mut p| top(p.remove(1), p.remove(0))).collect(),
+        tracks: parse_rows(section("top-tracks")).into_iter().map(|m| top(m.title, m.artist)).collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a profile the way last.fm shows it to visitors (December 2026), cut down to the parts that matter
+    #[test]
+    fn reads_a_public_profile() {
+        let grid = |links: &[&str]| links.iter().map(|l| format!("<li><a href=\"/x\"></a><p class=\"grid-items-item-main-text\"\n>\n<a href=\"{l}\" title=\"x\">x</a></p></li>")).collect::<String>();
+        let html = format!(
+            r#"<div class="header-avatar"><span class=" avatar "><img src="https://lastfm-img.freetls.fastly.net/i/u/avatar170s/b2.png" alt="x"></span></div>
+            <h1 class="header-title">
+                <a href="/user/RJ" >RJ</a></h1><span class="header-title-display-name">Richard J&#39;s
+            </span><span class="header-scrobble-since">• scrobbling since 20 Nov 2002
+            </span><h4 class="header-metadata-title">Scrobbles</h4><div class="
+                header-metadata-display
+            "><p title="That&#39;s an average"
+            > 152,330</p></div><h4 class="header-metadata-title">Artists</h4><div class="header-metadata-display"><p> 12</p></div>
+            <section id="top-artists" class="x">{}</section><section id="top-albums" class="x">{}</section>
+            <section id="top-tracks" class="x"><table><tr class="a"><td><a href="/music/Dire+Straits/_/Sultans+of+Swing">x</a></td></tr></table></section>
+            <table><tr><td><a href="/music/Not/_/Yours">x</a></td></tr></table>"#,
+            grid(&["/music/Dream+Theater", "/music/AC%2FDC"]),
+            grid(&["/music/Snoop+Dogg/Doggystyle"]),
+        );
+        let p = parse_user(&html, "rj").unwrap();
+        let i = p.info.unwrap();
+        assert_eq!((i.name.as_str(), i.realname.as_str(), i.playcount), ("RJ", "Richard J's", 152330));
+        assert_eq!(i.registered, 1037750400);
+        assert!(i.image.ends_with("/b2.png"));
+        let names = |l: &[Top]| l.iter().map(|t| format!("{}|{}", t.name, t.sub)).collect::<Vec<_>>();
+        assert_eq!(names(&p.artists), ["Dream Theater|", "AC/DC|"]);
+        assert_eq!(names(&p.albums), ["Doggystyle|Snoop Dogg"]);
+        assert_eq!(names(&p.tracks), ["Sultans of Swing|Dire Straits"]);
+        assert!(parse_user("<html>something else</html>", "rj").is_none());
+        assert_eq!((date("1 Jan 1970"), date("29 Feb 2024"), date("soon")), (Some(0), Some(1709164800), None));
+    }
+
+    /// asks last.fm itself: `cargo test real_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_real_profile_can_be_read() {
+        let p = user_page("RJ").unwrap();
+        let i = p.info.unwrap();
+        println!("{i:?}\n{:?}\n{:?}\n{:?}", p.artists, p.albums, p.tracks);
+        assert!(i.playcount > 100_000 && i.registered > 0 && !i.image.is_empty() && !p.artists.is_empty() && !p.albums.is_empty() && !p.tracks.is_empty());
+    }
 
     const NO_COVER: &str = "https://lastfm-img.freetls.fastly.net/i/u/64s/4128a6eb29f94943c9d206c08e625904.jpg";
 

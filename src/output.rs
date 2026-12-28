@@ -1,11 +1,13 @@
 //! Where the sound goes. The songs play into a mixer that belongs to the app, and a thread connects it to a sound
 //! device. When that device goes away, or another one is chosen here or in the system, the mixer is connected to the
 //! next one and the song goes on where it was.
+use crate::pulse;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::cpal::{default_host, Device};
 use rodio::dynamic_mixer::{self, DynamicMixer, DynamicMixerController};
 use rodio::source::Zero;
 use rodio::{OutputStream, Source};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,8 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_millis(1000);
 /// a device that has not asked for sound for this long is gone
 const DEAD: Duration = Duration::from_millis(1800);
+/// how often the system is asked whether the chosen device is back
+const ASK: Duration = Duration::from_secs(4);
 /// samples that are taken from the mixer at once (about 3 ms)
 const CHUNK: usize = 256;
 
@@ -74,8 +78,49 @@ fn default_name() -> Option<String> {
     default_host().default_output_device()?.name().ok()
 }
 
-/// The names of all devices. This can take a moment, so not on the thread that draws.
-pub fn devices() -> Vec<String> {
+/// on Linux the sound server has the real list, see `pulse`
+const LINUX: bool = cfg!(target_os = "linux");
+
+/// All devices: the name to choose one by, and the name to show. This can take a moment, so not on the thread that draws.
+pub fn devices() -> Vec<(String, String)> {
+    if LINUX {
+        if let Some(sinks) = pulse::sinks() {
+            return tell_apart(sinks);
+        }
+    }
+    let names = names();
+    if LINUX {
+        let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
+        let known: Vec<_> = names.iter().filter_map(|n| Some((n.clone(), pulse::alsa_label(n, &cards)?))).collect();
+        if !known.is_empty() {
+            return tell_apart(known);
+        }
+    }
+    names.into_iter().map(|n| (n.clone(), n)).collect()
+}
+
+/// two of the same kind get a number
+fn tell_apart(mut list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut seen: std::collections::HashMap<String, u32> = Default::default();
+    for (_, label) in list.iter_mut() {
+        let n = seen.entry(label.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            *label = format!("{label} ({n})");
+        }
+    }
+    list
+}
+
+/// whether a device can be used right now
+fn is_there(name: &str) -> bool {
+    match if LINUX { pulse::sinks() } else { None } {
+        Some(sinks) => sinks.iter().any(|(id, _)| id == name),
+        None => named(name).is_some(),
+    }
+}
+
+fn names() -> Vec<String> {
     let mut out: Vec<String> = default_host().output_devices().map(|d| d.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     out.retain(|n| seen.insert(n.clone()));
@@ -105,6 +150,8 @@ struct Link {
     from: Arc<Mutex<DynamicMixer<f32>>>,
     pulse: Arc<AtomicU64>,
     rate: u32,
+    /// the sound server was told to use another device than the system's (it remembers that)
+    moved: Cell<bool>,
 }
 
 impl Link {
@@ -117,6 +164,19 @@ impl Link {
             handle.play_raw(tap).ok()?;
             Some(Open { _stream: stream, live, name: d.name().unwrap_or_default(), right })
         };
+        if LINUX && (self.moved.get() || !wanted.is_empty()) {
+            if let Some(sinks) = pulse::sinks() {
+                let right = wanted.is_empty() || sinks.iter().any(|(id, _)| id == wanted);
+                let open = default_host().default_output_device().and_then(|d| start(&d, right));
+                if open.is_some() {
+                    let to = if right { wanted } else { "" };
+                    if pulse::send_to(to) {
+                        self.moved.set(!to.is_empty());
+                    }
+                    return open;
+                }
+            }
+        }
         let chosen = if wanted.is_empty() { None } else { named(wanted).and_then(|d| start(&d, true)) };
         chosen
             .or_else(|| start(&default_host().default_output_device()?, wanted.is_empty()))
@@ -130,6 +190,7 @@ impl Link {
         let (mut beat, mut heard) = (self.pulse.load(Relaxed), Instant::now());
         // a device that will not work is tried less and less often
         let (mut pause, mut tried) = (LOOK, Instant::now());
+        let mut asked = Instant::now();
         loop {
             let mut again = false;
             match orders.recv_timeout(LOOK) {
@@ -154,7 +215,10 @@ impl Link {
                     // the system uses another one now
                     Some(o) if wanted.is_empty() => default_name().is_some_and(|n| n != o.name),
                     // the chosen one was plugged in again
-                    Some(o) if !o.right => named(&wanted).is_some(),
+                    Some(o) if !o.right && asked.elapsed() >= ASK => {
+                        asked = Instant::now();
+                        is_there(&wanted)
+                    }
                     Some(_) => false,
                 };
                 if again && (dead || open.is_none()) {
@@ -187,7 +251,7 @@ impl Output {
             // (a mixer with nothing in it ends)
             ctrl.add(Zero::<f32>::new(2, rate));
             let _ = mixer_out.send(ctrl);
-            Link { from: Arc::new(Mutex::new(mixer)), pulse: Arc::default(), rate }.run(wanted, inbox, on2, ready);
+            Link { from: Arc::new(Mutex::new(mixer)), pulse: Arc::default(), rate, moved: Cell::new(false) }.run(wanted, inbox, on2, ready);
         });
         let mixer = mixer_in.recv().unwrap_or_else(|_| dynamic_mixer::mixer(2, 44100).0);
         // a device that takes very long to open must not keep the window from appearing
@@ -261,7 +325,7 @@ mod tests {
         assert!(out.is_on(), "this computer has no sound device");
         let n = Arc::new(AtomicU64::new(0));
         out.mixer.add(Count(n.clone()));
-        for d in devices().into_iter().chain(["gone".to_string(), String::new()]) {
+        for d in devices().into_iter().map(|(id, _)| id).chain(["gone".to_string(), String::new()]) {
             out.choose(&d);
             std::thread::sleep(Duration::from_millis(1500));
             let before = n.load(Relaxed);
@@ -269,6 +333,9 @@ mod tests {
             let per_second = (n.load(Relaxed) - before) * 2;
             println!("{d:?}: {per_second} samples a second, on: {}", out.is_on());
             assert!((60_000..120_000).contains(&per_second), "{d}: {per_second}");
+            if LINUX && pulse::sinks().is_some_and(|s| s.iter().any(|(id, _)| *id == d)) {
+                assert_eq!(pulse::playing_on().as_deref(), Some(d.as_str()));
+            }
         }
     }
 
@@ -278,6 +345,12 @@ mod tests {
         let o = Output::new("a device that is not there");
         o.choose("");
         let _ = o.is_on();
-        assert!(devices().iter().all(|d| !d.is_empty()));
+        assert!(devices().iter().all(|(id, label)| !id.is_empty() && !label.is_empty()));
+    }
+
+    #[test]
+    fn equal_devices_can_be_told_apart() {
+        let list = ["a", "b", "c"].map(|id| (id.to_string(), if id == "b" { "TV" } else { "USB Audio" }.to_string())).to_vec();
+        assert_eq!(tell_apart(list).into_iter().map(|(_, l)| l).collect::<Vec<_>>(), ["USB Audio", "TV", "USB Audio (2)"]);
     }
 }

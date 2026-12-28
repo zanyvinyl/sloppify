@@ -151,6 +151,8 @@ pub struct Settings {
     pub volume_exp: f32,
     /// the sound device to play on (empty: the one the system uses)
     pub output_device: String,
+    /// what that one is called, for when it is not connected
+    pub output_name: String,
     pub eq_on: bool,
     /// gain of each equalizer band in dB
     pub eq_bands: [f32; crate::eq::BANDS],
@@ -224,6 +226,7 @@ impl Default for Settings {
             volume: 0.7,
             volume_exp: 3.0,
             output_device: String::new(),
+            output_name: String::new(),
             eq_on: false,
             eq_bands: [0.0; crate::eq::BANDS],
             shuffle: false,
